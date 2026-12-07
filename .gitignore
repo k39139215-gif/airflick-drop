@@ -10,3 +10,12 @@ bin/
 .tunnel_url
 *.log
 *.tmp
+
+# Local environments & secrets
+.env
+.env.*
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
