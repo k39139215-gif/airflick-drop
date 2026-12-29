@@ -1,5 +1,11 @@
 # AirFlick Drop Troubleshooting Guide
 
+## Getting a reliable home-screen shortcut
+
+Use the **.local** QR first. If the address fails to open, try **Use IP QR** on the PC. A saved numeric address will need updating after a DHCP change. If the page opens but asks to pair again, check the hostname, port, browser profile and site storage. A bookmark in the browser used for pairing can avoid a standalone app’s separate storage. A page that cannot load cannot run reconnect logic.
+
+If two receivers are installed, quit the unwanted copy from its own tray menu before launching the intended one. Disable that copy’s sign-in option if appropriate. The new checkbox only controls the current checkout. The receiver prefers port 5050 when it is free.
+
 ## 1. White Screen in Mobile Browser
 - **Cause**: Using old LAN IP bookmark after router DHCP renewal or switching networks (e.g. from Wi-Fi to phone hotspot).
 - **Solution**: Scan the QR once and install the page as an AirFlick shortcut. The shortcut retains the pairing token and tries the stable mDNS name when the laptop receives a new IP. If the network itself changes, reopen the shortcut after connecting both devices to the same hotspot/Wi-Fi; scan the current QR again if the address or port has changed.

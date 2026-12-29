@@ -1,4 +1,5 @@
 import socket
+import time
 import os
 import sys
 import threading
@@ -40,9 +41,9 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
-from server import (run_server, get_lan_ip, get_lan_ips, start_mdns_broadcast,
+from server import (run_server, get_lan_hostname, get_lan_ips, start_mdns_broadcast,
                     stop_mdns_broadcast, DESKTOP_DIR, DEVICE_TOKEN, DEFAULT_PORT)
-from autostart import enable_autostart, disable_autostart, is_autostart_enabled, get_windows_startup_file
+from autostart import enable_autostart, disable_autostart, is_autostart_enabled
 
 LOCAL_SERVER_NAME = "airflick_drop_single_instance_lock_v2"
 
@@ -101,25 +102,19 @@ class AirFlickMainWindow(QMainWindow):
         self.setWindowTitle("AirFlick Drop • Mobile to Desktop")
         self.setFixedSize(500, 750)
         
-        # A different installed checkout may already own the startup entry.
-        try:
-            startup = get_windows_startup_file() if sys.platform == "win32" else None
-            if not startup or not os.path.exists(startup) or is_autostart_enabled():
-                enable_autostart()
-        except Exception as e:
-            print(f"[AirFlick] Autostart notice: {e}")
-        
         icon_path = os.path.join(os.path.dirname(__file__), "web", "icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
-        self.lan_ip = get_lan_ip()
         self.lan_ips = get_lan_ips()
-        self.hostname = socket.gethostname()
+        self.lan_ip = self.lan_ips[0] if self.lan_ips else ""
+        self.last_address = self.lan_ip
+        self.prefer_ip = False
+        self.next_mdns_retry = 0
         self.port = get_configured_server_port()
         self._select_receiver()
         self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
-        self.mdns_url = f"http://{self.hostname}.local:{self.port}"
+        self.mdns_url = f"http://{get_lan_hostname()}:{self.port}"
         self.mdns_available = False
         self.tunnel_url = None
         self.current_mode = "lan"  # 100% Offline Local & Mobile Hotspot mode
@@ -136,10 +131,7 @@ class AirFlickMainWindow(QMainWindow):
         # Advertise the stable local hostname before the first QR is rendered.
         # When the network later assigns a new IP, the installed shortcut keeps
         # using this hostname and mDNS resolves it to the new address.
-        try:
-            self.mdns_available = bool(start_mdns_broadcast(self.port)[0])
-        except Exception:
-            self.mdns_available = False
+        self._advertise()
         self._init_ui()
         self._init_tray()
         if not self.attached:
@@ -270,7 +262,7 @@ class AirFlickMainWindow(QMainWindow):
         qr_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         qr_layout.setSpacing(10)
 
-        instr = QLabel("Scan once • Install the shortcut to reconnect without QR", self)
+        instr = QLabel("Scan once, then add AirFlick to your home screen", self)
         instr.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 500;")
         qr_layout.addWidget(instr, alignment=Qt.AlignmentFlag.AlignCenter)
 
@@ -315,11 +307,11 @@ class AirFlickMainWindow(QMainWindow):
         self.mdns_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         mdns_box.addWidget(self.mdns_label)
 
-        copy_mdns_btn = QPushButton("📋", self)
-        copy_mdns_btn.setToolTip("Copy Permanent Hostname")
-        copy_mdns_btn.setStyleSheet("background: rgba(255, 255, 255, 0.06); color: #a78bfa; border-radius: 6px; padding: 4px 8px; font-size: 11px;")
-        copy_mdns_btn.clicked.connect(lambda: self.copy_specific_url(self.mdns_url))
-        mdns_box.addWidget(copy_mdns_btn)
+        self.qr_switch = QPushButton("Use IP QR", self)
+        self.qr_switch.setToolTip("Switch the QR between the stable name and the Wi-Fi IP")
+        self.qr_switch.setStyleSheet("background: rgba(255, 255, 255, 0.06); color: #a78bfa; border-radius: 6px; padding: 4px 8px; font-size: 11px;")
+        self.qr_switch.clicked.connect(self._switch_qr)
+        mdns_box.addWidget(self.qr_switch)
 
         qr_layout.addLayout(mdns_box)
 
@@ -361,7 +353,7 @@ class AirFlickMainWindow(QMainWindow):
         self.history_list.addItem(init_item)
 
         # Automatic Startup Toggle
-        self.autostart_checkbox = QCheckBox("🚀 Launch silently on laptop boot (Zero-Click Startup)", self)
+        self.autostart_checkbox = QCheckBox("Start AirFlick in the tray when I sign in", self)
         self.autostart_checkbox.setStyleSheet("""
             QCheckBox {
                 color: #94a3b8;
@@ -399,28 +391,41 @@ class AirFlickMainWindow(QMainWindow):
         self.sync_timer.start()
 
     def _on_autostart_toggled(self, checked):
-        if checked:
-            enable_autostart()
-            if hasattr(self, 'tray_icon') and self.tray_icon:
-                self.tray_icon.showMessage("AirFlick Drop", "Silent auto-start on laptop boot ENABLED", QSystemTrayIcon.MessageIcon.Information, 1500)
-        else:
-            disable_autostart()
-            if hasattr(self, 'tray_icon') and self.tray_icon:
-                self.tray_icon.showMessage("AirFlick Drop", "Auto-start on laptop boot DISABLED", QSystemTrayIcon.MessageIcon.Information, 1500)
+        ok = enable_autostart() if checked else disable_autostart()
+        enabled = is_autostart_enabled()
+        self.autostart_checkbox.blockSignals(True)
+        self.autostart_checkbox.setChecked(enabled)
+        self.autostart_checkbox.blockSignals(False)
+        message = "Tray startup enabled" if enabled else "Tray startup disabled"
+        if not ok or enabled != checked:
+            message = "Could not update startup. Check your Startup folder permissions."
+            self.hint_label.setText(message)
+        if self.tray_icon:
+            self.tray_icon.showMessage("AirFlick Drop", message, QSystemTrayIcon.MessageIcon.Information, 2500)
+
+    def _switch_qr(self):
+        self.prefer_ip = not self.prefer_ip
+        self.update_active_view()
 
     def switch_mode(self, mode="lan"):
         self.current_mode = "lan"
         self.update_active_view()
 
     def update_active_view(self):
-        self.server_url = self.mdns_url if self.mdns_available and self.port == DEFAULT_PORT else self.lan_url
+        use_name = self.mdns_available and not self.prefer_ip
+        self.server_url = self.mdns_url if use_name else self.lan_url
         self.url_label.setText(self.server_url or "Connect to Wi-Fi or a hotspot")
-        if hasattr(self, 'mdns_label'):
-            self.mdns_label.setText(f"Local hostname: {self.mdns_url}" if self.mdns_available else "Use the Wi-Fi address above")
-        if hasattr(self, 'hint_label'):
-            self.hint_label.setText("Connect Phone & Laptop to the same hotspot or Wi-Fi network")
-            available = ", ".join(self.lan_ips) if getattr(self, "lan_ips", None) else "No IPv4 interface detected"
-            self.hint_label.setToolTip(f"Detected IPv4 addresses: {available}. Allow AirFlick Drop through Windows Defender Firewall on private networks only.")
+        self.mdns_label.setText(self.lan_url if use_name else (
+            self.mdns_url if self.mdns_available else "Local name unavailable"))
+        self.qr_switch.setVisible(self.mdns_available)
+        self.qr_switch.setText("Use IP QR" if use_name else "Use name QR")
+        self.hint_label.setText("Save the name QR to reconnect after IP changes" if use_name else
+                                "IP shortcuts can stop working when your Wi-Fi address changes")
+        self.hint_label.setToolTip("Wi-Fi addresses: " + ", ".join(self.lan_ips))
+        self.status_badge.setText("● Active" if self.server_url else "Offline")
+        if not self.lan_ip:
+            self.mode_info_badge.setText("Waiting for a Wi-Fi connection")
+            self.hint_label.setText("Connect both devices to the same Wi-Fi")
         # The pairing key stays in the URL fragment: browsers never send it to
         # the server in an HTTP request or Referer header.
         if self.server_url:
@@ -454,17 +459,37 @@ class AirFlickMainWindow(QMainWindow):
     def on_tunnel_url_updated(self, url):
         self.tunnel_url = url
 
-    def periodic_sync(self):
-        # 1. Check if LAN IP has changed (e.g. connected to mobile hotspot or switched Wi-Fi)
-        previous_ips = set(self.lan_ips) if hasattr(self, "lan_ips") else set()
-        self.lan_ips = get_lan_ips()
-        current_ip = get_lan_ip()
-        if current_ip != self.lan_ip or previous_ips != set(self.lan_ips):
-            print(f"[AirFlick] Network change detected: {self.lan_ip} -> {current_ip}")
-            self.lan_ip = current_ip
-            self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
+    def _advertise(self):
+        self.next_mdns_retry = time.monotonic() + 30
+        if not self.lan_ip:
+            stop_mdns_broadcast()
+            self.mdns_available = False
+        elif self.attached:
+            self.mdns_available = self.attached_mdns
+        else:
             self.mdns_available = bool(start_mdns_broadcast(self.port)[0])
-            self.update_active_view()
+
+    def periodic_sync(self, force=False):
+        addresses = get_lan_ips()
+        retry = addresses and not self.mdns_available and time.monotonic() >= self.next_mdns_retry
+        if not force and addresses == self.lan_ips and not retry:
+            return
+        self.lan_ips = addresses
+        self.lan_ip = addresses[0] if addresses else ""
+        self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
+        self._advertise()
+        if not self.lan_ip:
+            self.mode_info_badge.setText("Waiting for a Wi-Fi connection")
+        elif self.last_address and self.last_address != self.lan_ip:
+            message = f"Wi-Fi IP changed: {self.last_address} → {self.lan_ip}"
+            self.mode_info_badge.setText(message)
+            if self.tray_icon:
+                self.tray_icon.showMessage("AirFlick", message, QSystemTrayIcon.MessageIcon.Information, 4000)
+        elif self.mode_info_badge.text().startswith("Waiting"):
+            self.mode_info_badge.setText("Wi-Fi connected")
+        if self.lan_ip:
+            self.last_address = self.lan_ip
+        self.update_active_view()
 
     def _select_receiver(self):
         self.attached = False
@@ -499,6 +524,7 @@ class AirFlickMainWindow(QMainWindow):
                         process = psutil.Process(connection.pid)
                         if is_airflick_process(process, os.path.dirname(os.path.abspath(__file__))):
                             if compatible:
+                                self.attached_mdns = bool(info.get("mdns_available"))
                                 self.attached = True
                                 return
                             process.terminate()
@@ -532,16 +558,7 @@ class AirFlickMainWindow(QMainWindow):
         t.start()
 
     def refresh_all_connections(self):
-        self.lan_ips = get_lan_ips()
-        self.lan_ip = get_lan_ip()
-        self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
-        try:
-            self.mdns_available = bool(start_mdns_broadcast(self.port)[0])
-        except Exception:
-            self.mdns_available = False
-        self.update_active_view()
-        if hasattr(self, 'tray_icon') and self.tray_icon:
-            self.tray_icon.showMessage("AirFlick", f"IP Updated: {self.lan_ip}", QSystemTrayIcon.MessageIcon.Information, 1000)
+        self.periodic_sync(force=True)
 
     def on_file_received(self, file_path, file_name, file_count=1, already_existed=False):
         prefix = "⚡ [BUMPED TO TOP]" if already_existed else "📁"

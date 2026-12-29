@@ -572,3 +572,53 @@ def test_mdns_failure_clears_previous_advertisement(monkeypatch):
     assert server.start_mdns_broadcast(5050) == (None, None)
     assert server.current_zc is None
     assert server.current_service_info is None
+
+
+def raw_chunk(client, payload, **overrides):
+    import json
+    from urllib.parse import quote
+    meta = dict(transfer_id="ac" * 16, filename="test file.bin", total_chunks=1, chunk_index=0,
+                total_size=len(payload), chunk_size=server.CHUNK_SIZE,
+                chunk_sha256=hashlib.sha256(payload).hexdigest())
+    meta.update(overrides)
+    return client.post("/api/upload_chunk", data=payload, content_type="application/octet-stream",
+                       headers={**auth_headers(), "X-AirFlick-Meta": quote(json.dumps(meta))})
+
+
+def test_raw_transport_matches_multipart_recovery_and_integrity(client):
+    data = b"x" * server.CHUNK_SIZE
+    meta = dict(total_chunks=2, total_size=len(data) + 4)
+    assert raw_chunk(client, data, **meta).get_json()["durable_next"] == 1
+    assert raw_chunk(client, data, **meta).get_json()["duplicate"]
+    server._transfers.pop("ac" * 16)["handle"].close()
+    assert raw_chunk(client, b"tail", **meta, chunk_index=1, chunk_sha256="0" * 64).status_code == 400
+    final = raw_chunk(client, b"tail", **meta, chunk_index=1).get_json()
+    assert final["sha256"] == hashlib.sha256(data + b"tail").hexdigest()
+    assert (Path(server.DESKTOP_DIR) / final["filename"]).read_bytes() == data + b"tail"
+    assert raw_chunk(client, b"tail", **meta, chunk_index=1).get_json()["duplicate"]
+
+
+@pytest.mark.parametrize("bad", [dict(total_size=2), dict(filename="../file"), dict(chunk_index=0.5),
+                                 dict(transfer_id=[]), dict(chunk_size=1), dict(chunk_sha256="bad")])
+def test_raw_chunk_rejects_invalid_metadata(client, bad):
+    assert raw_chunk(client, b"x", **bad).status_code == 400
+    assert not server._transfers
+
+
+def test_raw_capability_pairing_and_cors(client):
+    info = client.get("/api/tunnel_info").get_json()
+    assert info["raw_chunks"] is True
+    assert info["receiver_id"] == hashlib.sha256(("AirFlick receiver:" + server.DEVICE_TOKEN).encode()).hexdigest()[:32]
+    assert server.DEVICE_TOKEN not in str(info)
+    assert client.post("/api/upload_chunk", data=b"x", content_type="application/octet-stream").status_code == 401
+    response = client.options("/api/upload_chunk", headers={
+        "Origin": "http://pc.local:5050", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type, x-airflick-meta, x-airflick-token"})
+    assert response.status_code == 204
+    assert "X-AirFlick-Meta" in response.headers["Access-Control-Allow-Headers"]
+    assert raw_chunk(client, b"").get_json()["sha256"] == hashlib.sha256(b"").hexdigest()
+
+
+def test_mdns_hostname_is_one_stable_dns_label(monkeypatch):
+    monkeypatch.setattr(server.socket, "gethostname", lambda: "Home PC.local")
+    assert server.get_lan_hostname() == "Home-PC.local"

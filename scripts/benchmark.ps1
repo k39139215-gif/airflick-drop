@@ -24,10 +24,9 @@ if (Test-Path -LiteralPath $OutputDirectory) {
     throw "Output directory already exists, preserving its contents: $OutputDirectory"
 }
 
-$python = Get-Command -Name "python.exe" -CommandType Application -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-if (-not $python) {
-    throw "Python was not found on PATH. Install Python 3 and project requirements first."
+$python = Join-Path $projectRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $python)) {
+    $python = (Get-Command -Name "python.exe" -CommandType Application -ErrorAction Stop).Source
 }
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
@@ -43,7 +42,7 @@ $arguments = @(
 
 Write-Host "Running AirFlick loopback benchmark ($Profile) for $($Sizes -join ', ')"
 Write-Host "Results will be written under $OutputDirectory"
-& $python.Source @arguments
+& $python @arguments
 if ($LASTEXITCODE -ne 0) {
     throw "The benchmark exited with code $LASTEXITCODE. Its output directory has been preserved for inspection."
 }
