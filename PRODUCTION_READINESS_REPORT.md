@@ -1,6 +1,16 @@
 # Production readiness report
 
-Current checkout validation on 2026-12-29: `python -m pytest -ra -q` — **46 passed**; `node tests/test_frontend_hash.js` and `node tests/test_service_worker.js` passed; all 13 Python files compiled, the inline browser script parsed, and `git diff --check` passed. Both fast and conservative 100 MB loopback benchmark-wrapper smoke runs completed with matching SHA-256 and zero failed chunks. The benchmark CSV imports with PowerShell after its metric headers were made case-insensitively unique. The checked-in 15 GB evidence remains the previously measured conservative loopback result. Physical phone/LAN behavior and power-loss durability remain unverified.
+## Windows verification on December 29, 2026
+
+All **50 pytest tests passed**, including the 46 recovered tests and four new checks for port configuration, collision handling and QR sizing. Both Node suites passed. All 13 tracked Python files compiled. The JavaScript files, inline sender script, web manifest and PowerShell benchmark wrapper passed syntax checks. The earlier 100 MB benchmark runs in both profiles and the conservative 15 GB result remain historical loopback evidence.
+
+The Windows batch file started the project Python environment from outside the checkout. With another checkout already listening on 5050, the companion selected 5051 and registered mDNS. Its rendered QR decoded in memory to the selected LAN address and the current per-user pairing credential. The test used Qt offscreen and separate receive and staging directories. The test runs exited through the companion's quit action, released the test port and left the original listener and startup entry unchanged.
+
+The sender HTML, service worker, manifest and icon returned HTTP 200 and matched the files on disk over localhost, IPv4 loopback and the PC's own Wi-Fi address. Authenticated transfers of 65,537 bytes through `/api/upload_chunk` and 8,193 bytes through `/upload` matched the original SHA-256 on disk and in the receiver response. A temporary static copy of each synthetic payload was downloaded over HTTP, verified and removed. Received files remain private to the PC.
+
+A separate Node integration check ran the served sender script with simulated touch events and an HTTP adapter against the live Wi-Fi address. Two consecutive flicks sent 10,979 bytes and 8,388,621 bytes in three chunks. Both files matched the source SHA-256 in the receiver response and on disk. The frontend suite also covers duplicate flicks, cancellation, delayed retries, stale reconnects and the retry limit.
+
+In-app browser navigation timed out before rendering. An actual phone scan, browser gesture, external firewall traversal and a disconnected hotspot transfer remain unverified.
 
 ## Gate results
 
@@ -21,16 +31,16 @@ Current checkout validation on 2026-12-29: `python -m pytest -ra -q` — **46 pa
 | Current chunk profiles | **PASS (loopback only)** | 100 MB, 1 GB, and 5 GB each verified in conservative 2 MiB and fast 8 MiB modes. Fast mode was faster at 100 MB/5 GB and slightly slower at 1 GB in these single trials. |
 | LAN/mobile throughput | **NOT TESTED** | Android, iPhone, hotspot, and isolated-router hardware were unavailable. |
 | Failure injection and recovery | **PARTIAL** | Automated protocol and publish failures pass; physical disconnections, sleep/wake, disk-full and permissions remain untested. |
-| Windows packaging/startup/firewall | **NOT TESTED** | Source and launcher reviewed; no clean-machine install or firewall integration run. |
+| Windows packaging/startup/firewall | **PARTIAL** | Batch launch and shutdown passed on this PC. Clean installation, boot and firewall traversal still need testing. |
 | Independent security review | **NOT TESTED** | No external penetration test or deployed-network scan was performed. |
 
 ## Reported phone transfer and benchmark evidence
 
-The user reported approximately 129 MB transferred in about 60 seconds (about 2.15 MB/s decimal). This is a user observation, not an independently instrumented or repeatable benchmark. The earlier ~17 MB/s number was a historical loopback baseline, not the user''s Wi-Fi measurement. The current receiver API advertises the fast profile and 8 MiB chunks, but the 129 MB phone transfer has not yet been repeated against this confirmed build; no phone throughput conclusion is made.
+The user reported approximately 129 MB transferred in about 60 seconds (about 2.15 MB/s decimal). This is a user observation, not an independently instrumented or repeatable benchmark. The earlier ~17 MB/s number was a historical loopback baseline, not the user's Wi-Fi measurement. The current receiver API advertises the fast profile and 8 MiB chunks, but the 129 MB phone transfer has not yet been repeated against this confirmed build; no phone throughput conclusion is made.
 
 ## Benchmark evidence
 
-`benchmark_results.csv` contains historical baseline rows, current 100 MB/1 GB/5 GB single-trial profile comparisons, and a current 15 GB conservative trial. `benchmark_samples.csv` contains current raw per-sample observations; it is retained in the checkout. The harness streamed source-file creation, sampled receiver RSS/CPU/I/O, and compared source and destination SHA-256. Environment: Windows 11, Python 3.12.10, 12 logical CPUs, approximately 16.4 GB RAM; units are decimal. Loopback results must not be interpreted as Wi-Fi, hotspot, or phone performance.
+`benchmark_results.csv` contains historical baseline rows, current 100 MB/1 GB/5 GB single-trial profile comparisons, and a current 15 GB conservative trial. `benchmark_samples.csv` contains current raw per-sample observations; it is retained in the original benchmark workspace and excluded from Git. The harness streamed source-file creation, sampled receiver RSS/CPU/I/O, and compared source and destination SHA-256. Environment: Windows 11, Python 3.12.10, 12 logical CPUs, approximately 16.4 GB RAM; units are decimal. Loopback results must not be interpreted as Wi-Fi, hotspot, or phone performance.
 
 The earlier 10 GB attempt was manually interrupted after 7,683,964,928 bytes had been staged and therefore is not a successful transfer result. It is retained as a failure/recovery receipt in the working benchmark artifacts, not presented as a pass.
 

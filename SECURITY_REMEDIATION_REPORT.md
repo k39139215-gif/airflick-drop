@@ -16,7 +16,7 @@
 
 ## Execution evidence
 
-`python -m pytest -q --basetemp=work\pytest-after-fixes`: **46 passed**. `node tests\test_frontend_hash.js` passes SHA-256, size negotiation, persistent-pairing/reconnect guards, chunk geometry, and resume-hint checks; `node tests\test_service_worker.js` verifies the network-first app shell and that API/upload responses are never cached. The 100 MB, 1 GB, and 5 GB loopback transfers in each profile and current conservative 15 GB loopback transfer completed with matching source/destination SHA-256 and zero reported failed chunks. These checks do not establish production security, phone/browser behavior, or offline network compatibility.
+`python -m pytest -ra -q`: **50 passed**. `node tests\test_frontend_hash.js` passes SHA-256, size negotiation, persistent-pairing/reconnect guards, chunk geometry, and resume-hint checks; `node tests\test_service_worker.js` verifies the network-first app shell and that API/upload responses are never cached. The 100 MB, 1 GB, and 5 GB loopback transfers in each profile and current conservative 15 GB loopback transfer completed with matching source/destination SHA-256 and zero reported failed chunks. These checks do not establish production security, phone/browser behavior, or offline network compatibility.
 
 ## Remaining risks
 

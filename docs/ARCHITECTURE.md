@@ -31,7 +31,7 @@ AirFlick Drop provides high-velocity, cross-platform file transfers between mobi
 3. **`main_window.py`**:
    - PyQt6 desktop companion.
    - Local LAN and QR mode is the default. Tunnel support remains optional and is not part of local transfers.
-   - Single-instance IPC socket lock (`QLocalServer`). Before binding port `5050`, the GUI probes the existing `/api/tunnel_info` shape and only replaces an identifiable AirFlick Python listener when it is stale; unrelated port owners are not terminated.
+   - Single-instance IPC socket lock (`QLocalServer`). Before binding port `5050`, the GUI probes the existing `/api/tunnel_info` shape and only replaces an identifiable AirFlick Python listener when it is stale; other checkouts and unrelated port owners keep running. The companion chooses a free port and uses that port in the QR, advertised service and diagnostics.
    - Native system tray integration (`QSystemTrayIcon`).
 
 4. **`autostart.py`**:

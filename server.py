@@ -860,7 +860,7 @@ def upload_cancel_api():
     return jsonify({"status": "cancelled"})
 
 
-def start_mdns_broadcast(port):
+def stop_mdns_broadcast():
     global current_zc, current_service_info
     # Do not leave a stale advertisement marked available after an interface
     # change or when the current host has no usable address.
@@ -872,13 +872,20 @@ def start_mdns_broadcast(port):
             pass
     current_zc = None
     current_service_info = None
+
+
+def start_mdns_broadcast(port):
+    global current_zc, current_service_info
+    stop_mdns_broadcast()
+    zeroconf = None
     try:
         from zeroconf import ServiceInfo, Zeroconf
         addresses = [socket.inet_aton(ip) for ip in get_lan_ips()]
         if not addresses:
             return None, None
         hostname = get_lan_hostname().removesuffix(".local")
-        info = ServiceInfo("_http._tcp.local.", f"AirFlick Drop ({hostname})._http._tcp.local.",
+        instance = hostname if port == DEFAULT_PORT else f"{hostname}-{port}"
+        info = ServiceInfo("_http._tcp.local.", f"AirFlick Drop ({instance})._http._tcp.local.",
                            addresses=addresses, port=port, properties={"path": "/"},
                            server=f"{hostname}.local.")
         zeroconf = Zeroconf()
@@ -886,19 +893,22 @@ def start_mdns_broadcast(port):
         current_zc, current_service_info = zeroconf, info
         return zeroconf, info
     except Exception:
+        if zeroconf is not None:
+            zeroconf.close()
         current_zc = None
         current_service_info = None
         app.logger.warning("Local mDNS advertisement is unavailable")
         return None, None
 
 
-def run_server(callback=None, port=DEFAULT_PORT, enable_tunnel=False):
+def run_server(callback=None, port=DEFAULT_PORT, enable_tunnel=False, *, advertise=True):
     global on_file_dropped_callback, current_tunnel, current_tunnel_url, server_port
     on_file_dropped_callback = callback
     server_port = port
     addresses = get_lan_ips()
     print(f"AirFlick HTTP Server on port {port}; local IPv4 addresses: {', '.join(addresses) or 'none detected'}")
-    start_mdns_broadcast(port)
+    if advertise:
+        start_mdns_broadcast(port)
     if enable_tunnel:
         current_tunnel = CloudflareTunnel(port)
         current_tunnel.start(lambda url: _set_tunnel_url(url))

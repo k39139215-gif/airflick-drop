@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/k39139215-gif/airflick-drop/stargazers"><img src="https://img.shields.io/github/stars/k39139215-gif/airflick-drop?style=for-the-badge&color=6366f1" alt="Stars Badge"/></a>
   <a href="https://github.com/k39139215-gif/airflick-drop/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald?style=for-the-badge" alt="MIT License"/></a>
-  <a href="https://python.org"><img src="https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+"/></a>
+  <a href="https://python.org"><img src="https://img.shields.io/badge/Python-3.11%2B-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+"/></a>
   <a href="https://k39139215-gif.github.io/airflick-drop/"><img src="https://img.shields.io/badge/Live%20Web%20App-PWA%20Ready-violet?style=for-the-badge&logo=pwa" alt="Live Web App"/></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20iOS%20%7C%20macOS-amber?style=for-the-badge" alt="Platforms Supported"/>
 </p>
@@ -41,7 +41,7 @@ Apple AirDrop is brilliant inside the Apple walled garden, but completely breaks
 | **iPhone ➔ Windows** | ✅ **Native Zero-Lag** | ❌ Impossible | ❌ Impossible | ⚠️ Drops connections |
 | **Android ➔ Windows** | ✅ **Instant** | ❌ Impossible | ⚠️ Same account needed | ⚠️ WebRTC freezes |
 | **Mobile App Install** | ❌ **Zero (PWA Web)** | ⚠️ Built-in iOS only | ⚠️ Android only | ❌ Zero |
-| **Max File Size** | Configured cap: 15 GB; full-size transfer unverified | ⚠️ ~4 GB practical | ⚠️ 3 GB limit | ❌ Crashes >500 MB |
+| **Max File Size** | 15 GiB limit, 15 GB verified over loopback | ⚠️ ~4 GB practical | ⚠️ 3 GB limit | ❌ Crashes >500 MB |
 | **Different Networks (5G)**| ✅ **Full 5G Support** | ❌ Same Wi-Fi only | ❌ Same Wi-Fi only | ❌ Same Wi-Fi only |
 | **100% Offline (No Internet)**| Local Wi-Fi/hotspot path implemented; physical validation pending | ✅ Ad-hoc Wi-Fi | ⚠️ Needs Bluetooth handshake | ❌ Needs signaling server |
 | **Desktop Auto-Sort** | ✅ **Smart Bump-to-Top** | ❌ Dumps into Downloads | ❌ Dumps into Downloads | ❌ Dumps into Downloads |
@@ -52,10 +52,10 @@ Apple AirDrop is brilliant inside the Apple walled garden, but completely breaks
 ## 🚀 Key Features
 
 * **📱 Flick-to-Screen Gestures**: Drag the file card and flick upward toward your computer screen with real-time 3D tilt perspective, Web Audio synthesized whoosh effects, and physical haptic feedback.
-* **📦 Chunked file streaming**: Uses sequential, authenticated chunks and disk-backed staging. The launcher and server default to fast mode with 8 MiB chunks; conservative 2 MiB mode remains available for unreliable networks. The configured size cap is 15 GiB; a current conservative-profile loopback transfer at that size passed SHA-256 verification, while physical device-to-device validation remains pending. See `BENCHMARK_REPORT.md` for measured profile comparisons.
+* **📦 Chunked file streaming**: Uses sequential, authenticated chunks and disk-backed staging. The launcher and server default to fast mode with 8 MiB chunks; conservative 2 MiB mode remains available for unreliable networks. The configured size cap is 15 GiB; a conservative-profile loopback transfer of 15,000,000,000 bytes passed SHA-256 verification, while physical device-to-device validation remains pending. See `BENCHMARK_REPORT.md` for measured profile comparisons.
 * **⏸ Pause, Resume & Cancel**: Real-time Transfer HUD with live MB/s speed, progress bar, `⏸ Pause` / `▶ Resume`, and `✕ Cancel` (with automatic partial file cleanup).
 * **🚀 Smart Bump-to-Top on Desktop**: When a file lands on Desktop, AirFlick silently refreshes its timestamp to the current second so it immediately appears at the top of your Desktop grid.
-* **🛡️ Zero Data Breach Security**: Server only accepts uploads; it contains **zero file-browsing or download endpoints**. Unpaired strangers are rejected with `401 Unauthorized`.
+* **🛡️ Paired uploads**: Server only accepts uploads; it contains **zero file-browsing or download endpoints**. Unpaired strangers are rejected with `401 Unauthorized`.
 * **🔄 Local-first connectivity**: The desktop interface shows a local IPv4 URL and QR code. Optional Cloudflare tunneling is separate and requires internet connectivity.
 * **🔌 Silent Windows Autostart**: Launches silently in the Windows system tray on boot — zero black terminal windows or annoying popups.
 
@@ -89,7 +89,7 @@ airflick-drop/
 ## 🚀 Quickstart
 
 ### 1. Prerequisites
-* Python 3.10+
+* Python 3.11+
 * Windows 10/11, macOS, or Linux
 * Any modern mobile browser (iOS Safari, Android Chrome, Samsung Internet)
 
@@ -97,24 +97,24 @@ airflick-drop/
 ```bash
 git clone https://github.com/k39139215-gif/airflick-drop.git
 cd airflick-drop
-pip install -r requirements.txt
 ```
 
 ### 3. Run AirFlick
-**On Windows:**
-```bash
-python main_window.py
-```
-*(AirFlick will also automatically install a silent Windows startup launcher so it runs in the background on every reboot).*
+On Windows, double-click `Start_AirFlick.bat` in the project folder. The launcher uses the project's `.venv` and installs missing dependencies there on first use. Keep internet access available for that setup. A pre-existing startup entry for a different checkout is left in place.
+
+The companion tries port `5050` by default. If another checkout or application owns the port, the companion selects an available alternative. Use the address in the new window. To request a different port, set `$env:AIRFLICK_PORT = '5051'` in PowerShell and run `.\Start_AirFlick.bat` from the project directory.
+
+For a manual launch, install dependencies with `python -m pip install -r requirements.txt` and run `python main_window.py` in the same environment.
 
 ### 4. Connect Phone
-1. Scan the QR code displayed on the companion window with your phone's camera.
-2. Pick any photo, document, or huge 4K video.
-3. **Flick it up toward your screen** — it lands on your computer's Desktop instantly!
+
+1. Connect the phone and PC to the same trusted Wi-Fi or hotspot.
+2. Scan the QR in the current companion window. The plain IP address alone cannot pair a new browser.
+3. Choose a file, flick up and wait for confirmation. Click **Open Desktop** in the companion to see the received file. AirFlick saves to `%USERPROFILE%\Desktop` by default. Windows may show a different Desktop if OneDrive redirects it.
 
 ### Offline phone-to-laptop setup
 
-1. Install the Python requirements while internet is available, then run `Start_AirFlick.bat` (or `python main_window.py`) on Windows. The optional Cloudflare tunnel stays off by default.
+1. While internet is available, run `Start_AirFlick.bat` (or `python main_window.py`) on Windows. The optional Cloudflare tunnel stays off by default.
 2. Connect both devices to the same Wi-Fi router, or enable the phone hotspot and connect the Windows laptop to it. A hotspot must permit clients to reach each other; behavior varies by phone, carrier, Windows adapter, and firewall profile.
 3. On Windows, allow AirFlick/Python through Windows Defender Firewall on **Private networks only**. Never disable the firewall globally.
 4. Scan the QR once on the Windows app. On Android/Chrome, add AirFlick to the home screen; on iPhone, use Safari Share → Add to Home Screen. The paired browser stores the credential for that local origin, so reopen that same installed shortcut for later transfers. You may need to pair again if you clear site data, use a different browser/profile, or reset the laptop pairing token. The QR carries a bearer credential in its fragment; treat it as private.

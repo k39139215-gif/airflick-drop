@@ -1389,9 +1389,7 @@
         fileIndex: 0,
         completedFiles: 0,
         isRunning: true,
-        recovering: false,
-        recoveryAttempted: false,
-        networkRecoveryAttempts: 0
+        retryCount: 0
       };
 
       // Show Transfer Control HUD
@@ -1418,11 +1416,10 @@
       }
 
       if (!targetBase && window.location.hostname.includes('github.io')) {
-        setStatus('Connecting to Windows PC... please wait a moment', 'error');
-        resetCardPosition(true);
-        transferHud.classList.remove('visible');
+        const transfer = activeTransfer;
+        failActiveTransfer('Connecting to Windows PC... please wait a moment');
         initServerConnection().then(() => {
-          if (apiBase) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
+          if (apiBase && activeTransfer === transfer) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
         });
         return;
       }
@@ -1494,7 +1491,7 @@
     }
 
     function uploadNextChunk() {
-      if (activeTransfer.isCancelled || activeTransfer.isPaused) return;
+      if (!activeTransfer.isRunning || activeTransfer.isPaused) return;
       if (!pairingToken) {
         failActiveTransfer('Pair once with the laptop QR, then use the installed AirFlick shortcut anytime.');
         return;
@@ -1512,11 +1509,10 @@
       }
 
       if (!targetBase && window.location.hostname.includes('github.io')) {
-        setStatus('Connecting to Windows PC... please wait a moment', 'error');
-        resetCardPosition(true);
-        transferHud.classList.remove('visible');
+        const transfer = activeTransfer;
+        failActiveTransfer('Connecting to Windows PC... please wait a moment');
         initServerConnection().then(() => {
-          if (apiBase) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
+          if (apiBase && activeTransfer === transfer) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
         });
         return;
       }
@@ -1536,12 +1532,15 @@
       const xhr = new XMLHttpRequest();
       activeTransfer.currentXhr = xhr;
 
+      // A retry, resume or new flick replaces the request. Ignore delayed work from its predecessor.
+      const isCurrent = () => activeTransfer.isRunning && !activeTransfer.isPaused && activeTransfer.currentXhr === xhr;
+
       // Scale the timeout with the negotiated chunk while retaining the
       // existing 25-second floor for legacy 2 MiB clients.
       xhr.timeout = Math.max(25000, Math.ceil((chunkSize / CHUNK_SIZE) * 25000));
 
       xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && !activeTransfer.isPaused && !activeTransfer.isCancelled) {
+        if (e.lengthComputable && isCurrent()) {
           const currentChunkSent = e.loaded;
           const totalSent = activeTransfer.uploadedBytes + start + Math.min(currentChunkSent, chunkBlob.size);
           const percent = Math.min(Math.round((totalSent / activeTransfer.totalBytes) * 100), 99);
@@ -1557,69 +1556,45 @@
         }
       };
 
-      const handleChunkFailure = (reason) => {
-        if (activeTransfer.isCancelled || activeTransfer.isPaused || activeTransfer.currentXhr !== xhr) return;
-
-        const isNetworkFailure = reason === 'Network disconnected' || reason === 'Request timed out';
-        if (isNetworkFailure && !activeTransfer.recoveryAttempted) {
-          activeTransfer.recoveryAttempted = true;
-          recoverAfterNetworkChange(targetBase).then((connected) => {
-            if (activeTransfer.currentXhr === xhr) activeTransfer.currentXhr = null;
-            if (activeTransfer.isCancelled || activeTransfer.isPaused) return;
-            activeTransfer.recoveryAttempted = false;
-            if (connected) {
-              activeTransfer.retryCount = 0;
-              uploadNextChunk();
-              return;
-            }
-            activeTransfer.retryCount = (activeTransfer.retryCount || 0) + 1;
-            if (activeTransfer.retryCount <= 3) {
-              hudSpeed.textContent = `Retrying chunk ${cIndex + 1}/${activeTransfer.totalChunks}...`;
-              setStatus('Laptop connection unavailable. Retrying…', 'warning');
-              setTimeout(() => {
-                if (!activeTransfer.isCancelled && !activeTransfer.isPaused) uploadNextChunk();
-              }, 1500);
-            } else {
-              failActiveTransfer('Laptop connection lost. Reconnect to the same hotspot/Wi-Fi and tap retry. Your pairing is retained.');
-            }
-          });
+      const handleChunkFailure = async (reason) => {
+        if (!isCurrent()) return;
+        const networkFailure = reason === 'Network disconnected' || reason === 'Request timed out';
+        if (++activeTransfer.retryCount > 3) {
+          failActiveTransfer(networkFailure
+            ? 'Laptop connection lost. Reconnect to the same hotspot/Wi-Fi and try again. Your pairing is retained.'
+            : 'Transfer failed: ' + reason + '. The incomplete file was not finalized. Select the files again to retry.');
           return;
         }
-
-        activeTransfer.retryCount = (activeTransfer.retryCount || 0) + 1;
-        if (activeTransfer.retryCount <= 3) {
-          console.warn(`Chunk ${cIndex + 1}/${activeTransfer.totalChunks} failed (${reason}), retrying attempt ${activeTransfer.retryCount}/3`);
-          hudSpeed.textContent = `Retrying chunk ${cIndex + 1}/${activeTransfer.totalChunks}...`;
-          setStatus(`Network hiccup, retrying chunk (${activeTransfer.retryCount}/3)... ⚡`, 'warning');
-          setTimeout(() => {
-            if (!activeTransfer.isCancelled && !activeTransfer.isPaused) {
-              uploadNextChunk();
-            }
-          }, 1000);
-        } else {
-          failActiveTransfer('Transfer failed: ' + reason + '. The incomplete file was not finalized. Select the files again to retry.');
+        if (networkFailure) {
+          const connected = await recoverAfterNetworkChange(targetBase, isCurrent);
+          if (!isCurrent()) return;
+          if (connected) {
+            uploadNextChunk();
+            return;
+          }
         }
+        hudSpeed.textContent = `Retrying chunk ${cIndex + 1}/${activeTransfer.totalChunks}...`;
+        setStatus(`Retrying chunk (${activeTransfer.retryCount}/3)...`, 'warning');
+        setTimeout(() => {
+          if (isCurrent()) uploadNextChunk();
+        }, networkFailure ? 1500 : 1000);
       };
 
       xhr.onload = () => {
-        if (activeTransfer.isCancelled) return;
+        if (!isCurrent()) return;
 
-        if (xhr.status === 409 && activeTransfer.currentXhr === xhr) {
+        if (xhr.status === 409) {
           // A durable checkpoint may be behind the last acknowledged chunk
           // after a receiver restart. Rewind only to the server's validated
           // expected index; the server remains authoritative for ordering.
           try {
             const conflict = JSON.parse(xhr.responseText);
             const expected = getRecoverableChunkIndex(conflict, cIndex, activeTransfer.totalChunks);
-            if (expected !== null) {
+            if (expected !== null && expected < cIndex) {
               activeTransfer.chunkIndex = expected;
-              activeTransfer.retryCount = 0;
               hudSpeed.textContent = `Resuming chunk ${expected + 1}/${activeTransfer.totalChunks}...`;
               setTimeout(() => {
-                if (!activeTransfer.isCancelled && !activeTransfer.isPaused && activeTransfer.currentXhr === xhr) {
-                  activeTransfer.currentXhr = null;
-                  uploadNextChunk();
-                }
+                if (isCurrent()) uploadNextChunk();
               }, 0);
               return;
             }
@@ -1628,8 +1603,7 @@
           }
         }
 
-        if (xhr.status === 200 && activeTransfer.currentXhr === xhr) {
-          activeTransfer.retryCount = 0; // Reset retry counter on success
+        if (xhr.status === 200) {
           let result;
           try { result = JSON.parse(xhr.responseText); } catch (_error) { handleChunkFailure('Invalid receiver response'); return; }
           if (result.status !== 'chunk_saved' && result.status !== 'completed') {
@@ -1655,6 +1629,8 @@
           } else {
             activeTransfer.chunkIndex++;
           }
+          // Only a valid acknowledgement restores the retry budget.
+          activeTransfer.retryCount = 0;
           if (activeTransfer.chunkIndex < activeTransfer.totalChunks) {
             if (!activeTransfer.isPaused && !activeTransfer.isCancelled) {
               uploadNextChunk();
@@ -1698,13 +1674,16 @@
       xhr.open('POST', endpointUrl, true);
       xhr.setRequestHeader('X-AirFlick-Token', pairingToken);
       sha256Hex(chunkBlob).then(hash => {
-        if (activeTransfer.currentXhr !== xhr || activeTransfer.isCancelled) return;
+        if (!isCurrent()) return;
         formData.set('chunk_sha256', hash);
         xhr.send(formData);
-      }).catch(() => failActiveTransfer('This browser cannot verify transfer chunks securely.'));
+      }).catch(() => {
+        if (isCurrent()) failActiveTransfer('This browser cannot verify transfer chunks securely.');
+      });
     }
 
     function toggleTransferPause() {
+      if (!activeTransfer.isRunning || activeTransfer.completedFiles === activeTransfer.files.length) return;
       if (activeTransfer.isPaused) {
         // Resume
         activeTransfer.isPaused = false;
@@ -1728,6 +1707,8 @@
     }
 
     function cancelActiveTransfer() {
+      if (!activeTransfer.isRunning || activeTransfer.completedFiles === activeTransfer.files.length) return;
+      activeTransfer.isRunning = false;
       activeTransfer.isCancelled = true;
       if (activeTransfer.currentXhr) {
         activeTransfer.currentXhr.abort();
@@ -1792,7 +1773,11 @@
 
       if (navigator.vibrate) navigator.vibrate([35, 60, 35]);
 
+      const completed = activeTransfer;
+      completed.currentXhr = null;
       setTimeout(() => {
+        if (activeTransfer !== completed || !completed.isRunning) return;
+        completed.isRunning = false;
         transferHud.classList.remove('visible');
         resetFileState();
       }, 400);
@@ -1894,14 +1879,16 @@
       return [...new Set(candidates.map(normalizeEndpoint).filter(Boolean))];
     }
 
-    async function refreshLocalConnection(failedEndpoint) {
+    async function refreshLocalConnection(failedEndpoint, isCurrent = () => true) {
       for (const candidate of connectionCandidates(failedEndpoint)) {
+        if (!isCurrent()) return false;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 3000);
         try {
           const response = await fetch(candidate + '/api/tunnel_info', { cache: 'no-store', signal: controller.signal });
           if (response.ok) {
             const info = await response.json();
+            if (!isCurrent()) return false;
             rememberConnection(info, candidate);
             applyChunkNegotiation(info);
             return true;
@@ -1915,18 +1902,11 @@
       return false;
     }
 
-    async function recoverAfterNetworkChange(failedEndpoint) {
-      if (activeTransfer.isCancelled || activeTransfer.isPaused || activeTransfer.recovering) return false;
-      activeTransfer.recovering = true;
+    async function recoverAfterNetworkChange(failedEndpoint, isCurrent) {
       hudSpeed.textContent = 'Reconnecting…';
       setStatus('Network changed. Reconnecting to this laptop…', 'warning');
-      const connected = await refreshLocalConnection(failedEndpoint);
-      activeTransfer.recovering = false;
-      if (connected) {
-        activeTransfer.retryCount = 0;
-        activeTransfer.networkRecoveryAttempts = (activeTransfer.networkRecoveryAttempts || 0) + 1;
-        setStatus('Reconnected. Resuming transfer…', 'success');
-      }
+      const connected = await refreshLocalConnection(failedEndpoint, isCurrent);
+      if (connected && isCurrent()) setStatus('Reconnected. Resuming transfer…', 'success');
       return connected;
     }
 

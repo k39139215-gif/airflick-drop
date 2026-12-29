@@ -28,6 +28,88 @@ const negotiationSource = html.slice(negotiationStart, negotiationEnd);
 const negotiationContext = {};
 vm.runInNewContext(`${negotiationSource}\nthis.chunkSize = () => negotiatedChunkSize; this.apply = applyChunkNegotiation; this.chunkCount = getChunkCount; this.chunkBounds = getChunkBounds; this.recoverable = getRecoverableChunkIndex;`, negotiationContext);
 
+async function checkRepeatTransfers() {
+  const assert = require('node:assert/strict');
+  const ui = () => ({style: {}, classList: {add() {}, remove() {}}});
+  const timers = [];
+  const page = {
+    crypto: crypto.webcrypto, navigator: {}, pairingToken: 'test', apiBase: '',
+    activeTransfer: {}, selectedFiles: [], currentX: 0, activeObjectUrl: null,
+    playWhooshSound() {}, playSuccessChime() {}, setStatus() {},
+    fetch: async () => ({}), setTimeout: fn => timers.push(fn)
+  };
+  for (const name of ['card', 'transferHud', 'hudPauseBtn', 'hudProgressFill', 'hudSpeed',
+      'hudFileName', 'previewWrapper', 'placeholder', 'cardIcon', 'cardTitle', 'cardDesc',
+      'extBadge', 'fileName', 'fileHint', 'fileInput', 'cardFileInput', 'cameraInput']) {
+    page[name] = ui();
+  }
+  const requests = [];
+  page.apiBase = 'http://localhost:5050';
+  page.window = {location: new URL(page.apiBase)};
+  page.FormData = FormData;
+  page.XMLHttpRequest = class {
+    constructor() { this.upload = {}; requests.push(this); }
+    open() {}
+    setRequestHeader() {}
+    send(body) { this.body = body; }
+    abort() {}
+    respond(status, result) {
+      this.status = status;
+      this.responseText = JSON.stringify(result);
+      this.onload();
+    }
+  };
+  page.sha256Hex = context.hash;
+  const sender = html.slice(html.indexOf('    function triggerFlickFly()'), html.indexOf('    const GIST_ENDPOINT_RAW'));
+  const recovery = html.slice(html.indexOf('    async function recoverAfterNetworkChange'), html.indexOf('    async function initServerConnection'));
+  vm.runInNewContext([negotiationSource, sender, recovery].join('\n'), page);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const file = Object.assign(new Blob(['abc']), {name: 'one.txt'});
+  const sha256 = crypto.createHash('sha256').update('abc').digest('hex');
+  page.selectedFiles = [file];
+  page.triggerFlickFly();
+  page.triggerFlickFly();
+  await settle();
+  assert.equal(requests.length, 1, 'suppress a duplicate flick during upload');
+  assert.equal(requests[0].body.get('chunk_sha256'), sha256);
+  requests[0].respond(200, {status: 'completed', size: file.size, filename: file.name, sha256});
+  page.triggerFlickFly();
+  assert.equal(requests.length, 1, 'wait for the completion animation');
+  timers.shift()();
+  assert.equal(page.selectedFiles.length, 0);
+  page.selectedFiles = [file];
+  page.triggerFlickFly();
+  await settle();
+  assert.equal(requests.length, 2, 'allow another flick after completion');
+  requests[1].respond(503, {});
+  page.cancelActiveTransfer();
+  page.triggerFlickFly();
+  await settle();
+  assert.equal(requests.length, 3, 'allow retry after cancellation');
+  timers.shift()();
+  assert.equal(requests.length, 3, 'discard the retry timer after cancellation');
+
+  let reconnect;
+  page.refreshLocalConnection = () => new Promise(resolve => { reconnect = resolve; });
+  requests[2].onerror();
+  page.cancelActiveTransfer();
+  page.triggerFlickFly();
+  reconnect(true);
+  await settle();
+  assert.equal(requests.length, 4, 'ignore a stale reconnect after a new flick');
+
+  page.refreshLocalConnection = async () => true;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    requests.at(-1).ontimeout();
+    await settle();
+  }
+  assert.equal(requests.length, 7, 'limit retries even if the connection probe succeeds');
+  assert.equal(page.activeTransfer.isRunning, false);
+  page.triggerFlickFly();
+  await settle();
+  assert.equal(requests.length, 8, 'allow retry after failure');
+}
+
 async function check(input) {
   const bytes = Buffer.from(input);
   const actual = await context.hash(new Blob([bytes]));
@@ -36,6 +118,7 @@ async function check(input) {
 }
 
 (async () => {
+  await checkRepeatTransfers();
   await check(Buffer.alloc(0));
   await check(Buffer.from('abc'));
   await check(Buffer.alloc(2 * 1024 * 1024, 0x5a));
@@ -78,7 +161,7 @@ async function check(input) {
       throw new Error(`unsafe resume index was accepted: ${JSON.stringify(response)}`);
     }
   }
-  process.stdout.write('frontend SHA-256, chunk negotiation, and geometry checks passed\n');
+  process.stdout.write('frontend transfer lifecycle, SHA-256, chunk negotiation, and geometry checks passed\n');
 })().catch(error => {
   console.error(error.stack || error);
   process.exitCode = 1;

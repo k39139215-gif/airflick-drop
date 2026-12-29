@@ -1,6 +1,6 @@
 # Failure and recovery report
 
-Recovery checks cover the server durability and browser retry changes in the current checkout. Validation: **46 pytest tests passed**, and both frontend Node checks passed. The service worker uses a cached local app shell only when navigation cannot reach the receiver; transfer and API requests are always sent to the network.
+Recovery checks cover the server durability and browser retry changes in the current checkout. Validation: **50 pytest tests passed**, and both frontend Node checks passed. The service worker uses a cached local app shell only when navigation cannot reach the receiver; transfer and API requests are always sent to the network.
 
 ## Automated failure matrix
 

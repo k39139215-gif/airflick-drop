@@ -8,6 +8,62 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import main_window
 
 
+def test_configured_server_port_defaults_and_accepts_valid_override(monkeypatch):
+    monkeypatch.delenv("AIRFLICK_PORT", raising=False)
+    assert main_window.get_configured_server_port() == 5050
+    monkeypatch.setenv("AIRFLICK_PORT", "5051")
+    assert main_window.get_configured_server_port() == 5051
+
+
+def test_configured_server_port_falls_back_for_invalid_values(monkeypatch):
+    for value in ("", "not-a-port", "0", "65536", "-1"):
+        monkeypatch.setenv("AIRFLICK_PORT", value)
+        assert main_window.get_configured_server_port() == 5050
+
+
+def test_occupied_port_from_another_checkout_uses_a_free_port(monkeypatch):
+    import socket
+    from unittest.mock import Mock
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        window = SimpleNamespace(port=port)
+        response = Mock()
+        response.read.return_value = (
+            '{"port":%d,"transfer_profile":"fast","preferred_chunk_size":8388608}' % port
+        ).encode()
+        from contextlib import nullcontext
+        monkeypatch.setattr(main_window.urllib.request, "urlopen", lambda *a, **kw: nullcontext(response))
+        other = Mock()
+        other.cwd.return_value = os.path.dirname(os.path.dirname(main_window.__file__))
+        other.exe.return_value = r"C:\Python\pythonw.exe"
+        other.cmdline.return_value = ["pythonw.exe", "main_window.py"]
+        connection = SimpleNamespace(status="LISTEN", laddr=SimpleNamespace(port=port), pid=999)
+        monkeypatch.setattr(main_window.psutil, "net_connections", lambda **kw: [connection])
+        monkeypatch.setattr(main_window.psutil, "Process", lambda pid: other)
+        main_window.AirFlickMainWindow._select_receiver(window)
+        assert not window.attached and window.port != port
+        other.terminate.assert_not_called()
+        other.kill.assert_not_called()
+        with socket.socket() as probe:
+            probe.bind(("0.0.0.0", window.port))
+
+
+def test_pairing_qr_fits_inside_padded_label(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = main_window.QApplication.instance() or main_window.QApplication([])
+    label = main_window.QLabel()
+    label.setFixedSize(175, 175)
+    window = SimpleNamespace(qr_label=label)
+    for host in ("192.168.0.100:5051", "example-laptop.local:5050"):
+        main_window.AirFlickMainWindow._generate_qr_code(window, f"http://{host}/#token=" + "a" * 64)
+        assert 0 < label.pixmap().width() == label.pixmap().height() <= label.width() - 12
+    label.close()
+    app.processEvents()
+
+
 def test_receiver_compatibility_requires_current_capabilities():
     assert main_window.receiver_info_is_current({
         "port": 5050,
