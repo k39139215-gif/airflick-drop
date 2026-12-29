@@ -8,6 +8,8 @@ Thumbs.db
 .vscode/
 bin/
 .tunnel_url
+.device_token
+.device_token.*
 *.log
 *.tmp
 
@@ -19,3 +21,12 @@ venv/
 dist/
 build/
 *.egg-info/
+
+work/
+benchmark_samples.csv
+
+# Local runtime and private receiver artifacts
+.pytest_cache/
+AIRFLICK_PAIRING_QR.png
+Received From Phone/
+benchmark_environment.json
