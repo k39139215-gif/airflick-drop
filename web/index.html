@@ -14,8 +14,8 @@
   <link rel="apple-touch-icon" sizes="180x180" href="icon.png">
   <link rel="apple-touch-icon" sizes="192x192" href="icon.png">
   <link rel="apple-touch-icon" sizes="512x512" href="icon.png">
-  <title>AirFlick Drop • Instant AirDrop for Windows & Android/iPhone (Up to 15 GB)</title>
-  <meta name="description" content="Flick photos, 4K videos, and files up to 15 GB from your phone directly to Windows Desktop in seconds. Zero app installs. Works over local Wi-Fi, Hotspot, or 5G.">
+  <title>AirFlick Drop • Local file transfer for Windows</title>
+  <meta name="description" content="Transfer files from a mobile browser to your Windows laptop over the same local Wi-Fi or hotspot network. No mobile app required.">
   <meta name="keywords" content="airdrop for windows, airdrop alternative, transfer files phone to laptop, send photos iphone to windows, android to pc wireless transfer, snapdrop alternative, offline file transfer windows">
   <meta name="author" content="Kartik Bhosale">
   <link rel="canonical" href="https://k39139215-gif.github.io/airflick-drop/">
@@ -25,14 +25,14 @@
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://k39139215-gif.github.io/airflick-drop/">
   <meta property="og:title" content="AirFlick Drop • Instant AirDrop for Windows & Android/iPhone">
-  <meta property="og:description" content="Flick photos, 4K videos, and files up to 15 GB from your phone to Windows Desktop in seconds. No app install required.">
+  <meta property="og:description" content="Transfer files from a mobile browser to your Windows laptop over the same local Wi-Fi or hotspot network. No mobile app required.">
   <meta property="og:image" content="https://k39139215-gif.github.io/airflick-drop/icon.png">
 
   <!-- Twitter Cards -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:url" content="https://k39139215-gif.github.io/airflick-drop/">
   <meta name="twitter:title" content="AirFlick Drop • Instant AirDrop for Windows & Android/iPhone">
-  <meta name="twitter:description" content="Flick photos, 4K videos, and files up to 15 GB from your phone to Windows Desktop in seconds. Zero app install required.">
+  <meta name="twitter:description" content="Transfer files from a mobile browser to your Windows laptop over the same local Wi-Fi or hotspot network. No mobile app required.">
   <meta name="twitter:image" content="https://k39139215-gif.github.io/airflick-drop/icon.png">
 
   <!-- Schema.org Structured Data -->
@@ -42,7 +42,7 @@
     "@type": "WebApplication",
     "name": "AirFlick Drop",
     "url": "https://k39139215-gif.github.io/airflick-drop/",
-    "description": "Ultra-fast cross-platform file transfer tool. Send photos, 4K videos, and files up to 15 GB from Android and iPhone directly to Windows Desktop with zero app install.",
+    "description": "Transfer files from a mobile browser to a Windows laptop over a local Wi-Fi or hotspot network.",
     "applicationCategory": "UtilitiesApplication",
     "operatingSystem": "Windows 10, Windows 11, Android, iOS, macOS, Linux",
     "offers": {
@@ -845,7 +845,7 @@
       <div class="pwa-icon-box">📲</div>
       <div class="pwa-text-group">
         <div class="pwa-title">Install AirFlick</div>
-        <div class="pwa-sub">Add to Phone • Zero QR scanning</div>
+        <div class="pwa-sub">Install once • Use without scanning again</div>
       </div>
     </div>
     <div class="pwa-actions">
@@ -862,7 +862,7 @@
         <button class="pwa-btn-dismiss" onclick="closeIosInstallModal()">✕</button>
       </div>
       <div class="ios-modal-body">
-        <p style="font-size: 13px; color: #94a3b8; margin-bottom: 12px;">Add AirFlick to your home screen to flick photos and files anytime with zero QR scanning:</p>
+        <p style="font-size: 13px; color: #94a3b8; margin-bottom: 12px;">Add AirFlick to your home screen once. Your pairing is retained for future local transfers:</p>
         <ol class="ios-steps">
           <li>Tap the <span class="ios-share-badge">Share ⎋</span> button at the bottom of Safari.</li>
           <li>Scroll down and tap <span class="ios-share-badge">Add to Home Screen ⊕</span>.</li>
@@ -1019,11 +1019,6 @@
       } catch (e) {}
     }
 
-    // Force-delete any stale caches from previous versions so "offline ready" never appears
-    if ('caches' in window) {
-      caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
-    }
-
     const card = document.getElementById('flickCard');
     const fileInput = document.getElementById('fileInput');
     const cardFileInput = document.getElementById('cardFileInput');
@@ -1057,7 +1052,61 @@
     let activeObjectUrl = null;
 
     // Active Transfer State Machine for Pause & Cancel
-    const CHUNK_SIZE = 2 * 1024 * 1024; // 2MB optimal chunks for mobile networks
+    // CHUNK_SIZE remains the wire-compatible default for older receivers. A
+    // newer receiver may advertise a larger size through /api/tunnel_info;
+    // each transfer snapshots that value so retries and multi-file transfers
+    // never change chunk geometry halfway through a session.
+    const CHUNK_SIZE = 2 * 1024 * 1024;
+    const MIN_NEGOTIATED_CHUNK_SIZE = CHUNK_SIZE;
+    const MAX_NEGOTIATED_CHUNK_SIZE = 16 * 1024 * 1024;
+    let negotiatedChunkSize = CHUNK_SIZE;
+
+    function normalizeChunkSize(value) {
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < MIN_NEGOTIATED_CHUNK_SIZE ||
+          parsed > MAX_NEGOTIATED_CHUNK_SIZE || parsed % (1024 * 1024) !== 0) {
+        return CHUNK_SIZE;
+      }
+      return parsed;
+    }
+
+    function applyChunkNegotiation(info) {
+      if (!info || typeof info !== 'object') {
+        negotiatedChunkSize = CHUNK_SIZE;
+        return negotiatedChunkSize;
+      }
+      const mode = String(info.transfer_profile || info.transfer_mode || info.mode || '').toLowerCase();
+      if (mode === 'conservative' || mode === 'hotspot' || mode === 'mobile') {
+        negotiatedChunkSize = CHUNK_SIZE;
+        return negotiatedChunkSize;
+      }
+      // The server may use either name while this additive contract rolls out.
+      // Never infer a fast size from a list alone: old servers must stay 2 MiB.
+      const advertised = info.preferred_chunk_size ?? info.transfer_chunk_size ??
+        info.recommended_chunk_size ?? info.chunk_size;
+      negotiatedChunkSize = normalizeChunkSize(advertised);
+      return negotiatedChunkSize;
+    }
+
+    function getChunkCount(fileSize, chunkSize) {
+      return Math.max(1, Math.ceil(fileSize / chunkSize));
+    }
+
+    function getChunkBounds(fileSize, chunkIndex, chunkSize) {
+      const start = chunkIndex * chunkSize;
+      return { start, end: Math.min(start + chunkSize, fileSize) };
+    }
+
+    function getRecoverableChunkIndex(response, attemptedIndex, totalChunks) {
+      const raw = response && response.expected_chunk_index;
+      if (!(typeof raw === 'number' && Number.isInteger(raw)) &&
+          !(typeof raw === 'string' && /^\d+$/.test(raw))) return null;
+      const expected = Number(raw);
+      if (!Number.isSafeInteger(expected) || expected < 0 || expected >= totalChunks ||
+          expected > attemptedIndex) return null;
+      return expected;
+    }
+
     let activeTransfer = {
       id: null,
       file: null,
@@ -1071,6 +1120,57 @@
       retryCount: 0,
       currentXhr: null
     };
+
+    // Small, synchronous SHA-256 implementation for 2 MiB chunks. WebCrypto
+    // is unavailable on some phones when the local receiver uses plain HTTP.
+    async function sha256Hex(blob) {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const primes = [];
+      for (let candidate = 2; primes.length < 64; candidate++) {
+        let prime = true;
+        for (let divisor = 2; divisor * divisor <= candidate; divisor++) {
+          if (candidate % divisor === 0) { prime = false; break; }
+        }
+        if (prime) primes.push(candidate);
+      }
+      const constants = primes.map(value => Math.floor((Math.cbrt(value) % 1) * 0x100000000));
+      const state = primes.slice(0, 8).map(value => Math.floor((Math.sqrt(value) % 1) * 0x100000000));
+      const bitLength = bytes.length * 8;
+      const paddedLength = Math.ceil((bytes.length + 9) / 64) * 64;
+      const message = new Uint8Array(paddedLength);
+      message.set(bytes);
+      message[bytes.length] = 0x80;
+      const view = new DataView(message.buffer);
+      view.setUint32(paddedLength - 8, Math.floor(bitLength / 0x100000000));
+      view.setUint32(paddedLength - 4, bitLength >>> 0);
+      const words = new Uint32Array(64);
+      const rotate = (value, bits) => (value >>> bits) | (value << (32 - bits));
+      for (let offset = 0; offset < paddedLength; offset += 64) {
+        for (let index = 0; index < 16; index++) words[index] = view.getUint32(offset + index * 4);
+        for (let index = 16; index < 64; index++) {
+          const x = words[index - 15], y = words[index - 2];
+          const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3);
+          const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10);
+          words[index] = (words[index - 16] + s0 + words[index - 7] + s1) >>> 0;
+        }
+        let [a, b, c, d, e, f, g, h] = state;
+        for (let index = 0; index < 64; index++) {
+          const sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+          const choice = (e & f) ^ (~e & g);
+          const temp1 = (h + sum1 + choice + constants[index] + words[index]) >>> 0;
+          const sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+          const majority = (a & b) ^ (a & c) ^ (b & c);
+          const temp2 = (sum0 + majority) >>> 0;
+          h = g; g = f; f = e; e = (d + temp1) >>> 0;
+          d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+        }
+        state[0] = (state[0] + a) >>> 0; state[1] = (state[1] + b) >>> 0;
+        state[2] = (state[2] + c) >>> 0; state[3] = (state[3] + d) >>> 0;
+        state[4] = (state[4] + e) >>> 0; state[5] = (state[5] + f) >>> 0;
+        state[6] = (state[6] + g) >>> 0; state[7] = (state[7] + h) >>> 0;
+      }
+      return state.map(value => value.toString(16).padStart(8, '0')).join('');
+    }
 
     function formatBytes(bytes) {
       if (bytes < 1024) return bytes + ' B';
@@ -1254,6 +1354,11 @@
 
     // Trigger Flick and start chunked stream with Pause & Cancel
     function triggerFlickFly() {
+      if (!selectedFiles.length || activeTransfer.isRunning) return;
+      if (!pairingToken) {
+        setStatus('Pair once with the laptop QR, then use the installed AirFlick shortcut anytime.', 'error');
+        return;
+      }
       playWhooshSound();
       if (navigator.vibrate) navigator.vibrate([25, 45]);
 
@@ -1262,21 +1367,29 @@
       card.style.transform = `perspective(1000px) translate3d(${currentX * 1.2}px, -840px, 120px) rotateX(28deg) scale(0.55)`;
       card.style.opacity = '0';
 
-      const file = selectedFiles[0];
-      const transferId = 'af_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
-      const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+      const files = selectedFiles.slice();
+      const file = files[0];
+      const transferId = newTransferId();
+      const chunkSize = negotiatedChunkSize;
+      const totalChunks = getChunkCount(file.size, chunkSize);
 
       activeTransfer = {
         id: transferId,
         file: file,
         chunkIndex: 0,
         totalChunks: totalChunks,
+        chunkSize: chunkSize,
         isPaused: false,
         isCancelled: false,
         startTime: Date.now(),
-        totalBytes: file.size,
+        totalBytes: files.reduce((total, selected) => total + selected.size, 0),
         uploadedBytes: 0,
-        currentXhr: null
+        currentXhr: null,
+        files,
+        fileIndex: 0,
+        completedFiles: 0,
+        isRunning: true,
+        retryCount: 0
       };
 
       // Show Transfer Control HUD
@@ -1289,21 +1402,24 @@
       setStatus(`Sending "${file.name}"... 🚀`, 'success');
 
       // Direct high-speed stream for all files (handles photos, PDFs, and 30MB-500MB videos seamlessly)
-      uploadSingleDirect(file);
+      uploadNextChunk();
     }
 
     function uploadSingleDirect(file) {
+      if (!pairingToken) {
+        failActiveTransfer('Pair once with the laptop QR, then use the installed AirFlick shortcut anytime.');
+        return;
+      }
       let targetBase = apiBase || (isLocalEndpoint(window.location.hostname) ? window.location.origin : localStorage.getItem('airflick_api'));
       if (!targetBase && isLocalEndpoint(window.location.hostname)) {
         targetBase = window.location.origin;
       }
 
       if (!targetBase && window.location.hostname.includes('github.io')) {
-        setStatus('Connecting to Windows PC... please wait a moment', 'error');
-        resetCardPosition(true);
-        transferHud.classList.remove('visible');
+        const transfer = activeTransfer;
+        failActiveTransfer('Connecting to Windows PC... please wait a moment');
         initServerConnection().then(() => {
-          if (apiBase) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
+          if (apiBase && activeTransfer === transfer) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
         });
         return;
       }
@@ -1364,6 +1480,7 @@
 
       const endpointUrl = (targetBase ? targetBase.replace(/\/+$/, '') : '') + '/upload';
       xhr.open('POST', endpointUrl, true);
+      xhr.setRequestHeader('X-AirFlick-Token', pairingToken);
       xhr.send(formData);
     }
 
@@ -1374,12 +1491,16 @@
     }
 
     function uploadNextChunk() {
-      if (activeTransfer.isCancelled || activeTransfer.isPaused) return;
+      if (!activeTransfer.isRunning || activeTransfer.isPaused) return;
+      if (!pairingToken) {
+        failActiveTransfer('Pair once with the laptop QR, then use the installed AirFlick shortcut anytime.');
+        return;
+      }
 
       const file = activeTransfer.file;
       const cIndex = activeTransfer.chunkIndex;
-      const start = cIndex * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const chunkSize = activeTransfer.chunkSize || CHUNK_SIZE;
+      const { start, end } = getChunkBounds(file.size, cIndex, chunkSize);
       const chunkBlob = file.slice(start, end);
 
       let targetBase = apiBase || (isLocalEndpoint(window.location.hostname) ? window.location.origin : localStorage.getItem('airflick_api'));
@@ -1388,11 +1509,10 @@
       }
 
       if (!targetBase && window.location.hostname.includes('github.io')) {
-        setStatus('Connecting to Windows PC... please wait a moment', 'error');
-        resetCardPosition(true);
-        transferHud.classList.remove('visible');
+        const transfer = activeTransfer;
+        failActiveTransfer('Connecting to Windows PC... please wait a moment');
         initServerConnection().then(() => {
-          if (apiBase) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
+          if (apiBase && activeTransfer === transfer) setStatus('Connected to PC! Tap & flick again 🚀', 'success');
         });
         return;
       }
@@ -1402,64 +1522,140 @@
       formData.append('filename', file.name);
       formData.append('chunk_index', cIndex);
       formData.append('total_chunks', activeTransfer.totalChunks);
+      formData.append('total_size', file.size);
+      // Optional additive field. Older receivers ignore it and continue to
+      // apply their legacy 2 MiB contract.
+      formData.append('chunk_size', chunkSize);
+      formData.append('chunk_sha256', '');
       formData.append('chunk', chunkBlob, file.name);
 
       const xhr = new XMLHttpRequest();
       activeTransfer.currentXhr = xhr;
 
-      // 25-second timeout per 2MB chunk prevents infinite freeze on mobile networks
-      xhr.timeout = 25000;
+      // A retry, resume or new flick replaces the request. Ignore delayed work from its predecessor.
+      const isCurrent = () => activeTransfer.isRunning && !activeTransfer.isPaused && activeTransfer.currentXhr === xhr;
+
+      // Scale the timeout with the negotiated chunk while retaining the
+      // existing 25-second floor for legacy 2 MiB clients.
+      xhr.timeout = Math.max(25000, Math.ceil((chunkSize / CHUNK_SIZE) * 25000));
 
       xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && !activeTransfer.isPaused && !activeTransfer.isCancelled) {
+        if (e.lengthComputable && isCurrent()) {
           const currentChunkSent = e.loaded;
-          const totalSent = start + currentChunkSent;
-          const percent = Math.min(Math.round((totalSent / file.size) * 100), 99);
+          const totalSent = activeTransfer.uploadedBytes + start + Math.min(currentChunkSent, chunkBlob.size);
+          const percent = Math.min(Math.round((totalSent / activeTransfer.totalBytes) * 100), 99);
           const elapsed = (Date.now() - activeTransfer.startTime) / 1000;
           const speedMBps = elapsed > 0 ? ((totalSent / 1024 / 1024) / elapsed).toFixed(1) : '0';
 
           hudProgressFill.style.width = percent + '%';
           hudSpeed.textContent = `${speedMBps} MB/s • ${percent}%`;
-          setStatus(`${percent}% • ${speedMBps} MB/s (${formatBytes(totalSent)}/${formatBytes(file.size)})`, 'success');
+          setStatus(`${percent}% • ${speedMBps} MB/s (${formatBytes(totalSent)}/${formatBytes(activeTransfer.totalBytes)})`, 'success');
 
           const badgeText = document.getElementById('targetPc');
           if (badgeText) badgeText.textContent = `Streaming ${percent}% • ${speedMBps} MB/s`;
         }
       };
 
-      const handleChunkFailure = (reason) => {
-        if (activeTransfer.isCancelled || activeTransfer.isPaused) return;
-
-        activeTransfer.retryCount = (activeTransfer.retryCount || 0) + 1;
-        if (activeTransfer.retryCount <= 3) {
-          console.warn(`Chunk ${cIndex + 1}/${activeTransfer.totalChunks} failed (${reason}), retrying attempt ${activeTransfer.retryCount}/3`);
-          hudSpeed.textContent = `Retrying chunk ${cIndex + 1}/${activeTransfer.totalChunks}...`;
-          setStatus(`Network hiccup, retrying chunk (${activeTransfer.retryCount}/3)... ⚡`, 'warning');
-          setTimeout(() => {
-            if (!activeTransfer.isCancelled && !activeTransfer.isPaused) {
-              uploadNextChunk();
-            }
-          }, 1000);
-        } else {
-          setStatus('Transfer failed: ' + reason + ' • Tap to retry', 'error');
-          resetCardPosition(true);
-          transferHud.classList.remove('visible');
+      const handleChunkFailure = async (reason) => {
+        if (!isCurrent()) return;
+        const networkFailure = reason === 'Network disconnected' || reason === 'Request timed out';
+        if (++activeTransfer.retryCount > 3) {
+          failActiveTransfer(networkFailure
+            ? 'Laptop connection lost. Reconnect to the same hotspot/Wi-Fi and try again. Your pairing is retained.'
+            : 'Transfer failed: ' + reason + '. The incomplete file was not finalized. Select the files again to retry.');
+          return;
         }
+        if (networkFailure) {
+          const connected = await recoverAfterNetworkChange(targetBase, isCurrent);
+          if (!isCurrent()) return;
+          if (connected) {
+            uploadNextChunk();
+            return;
+          }
+        }
+        hudSpeed.textContent = `Retrying chunk ${cIndex + 1}/${activeTransfer.totalChunks}...`;
+        setStatus(`Retrying chunk (${activeTransfer.retryCount}/3)...`, 'warning');
+        setTimeout(() => {
+          if (isCurrent()) uploadNextChunk();
+        }, networkFailure ? 1500 : 1000);
       };
 
       xhr.onload = () => {
-        if (activeTransfer.isCancelled) return;
+        if (!isCurrent()) return;
+
+        if (xhr.status === 409) {
+          // A durable checkpoint may be behind the last acknowledged chunk
+          // after a receiver restart. Rewind only to the server's validated
+          // expected index; the server remains authoritative for ordering.
+          try {
+            const conflict = JSON.parse(xhr.responseText);
+            const expected = getRecoverableChunkIndex(conflict, cIndex, activeTransfer.totalChunks);
+            if (expected !== null && expected < cIndex) {
+              activeTransfer.chunkIndex = expected;
+              hudSpeed.textContent = `Resuming chunk ${expected + 1}/${activeTransfer.totalChunks}...`;
+              setTimeout(() => {
+                if (isCurrent()) uploadNextChunk();
+              }, 0);
+              return;
+            }
+          } catch (_error) {
+            // Fall through to the bounded retry path for generic 409 errors.
+          }
+        }
 
         if (xhr.status === 200) {
-          activeTransfer.retryCount = 0; // Reset retry counter on success
-          activeTransfer.chunkIndex++;
+          let result;
+          try { result = JSON.parse(xhr.responseText); } catch (_error) { handleChunkFailure('Invalid receiver response'); return; }
+          if (result.status !== 'chunk_saved' && result.status !== 'completed') {
+            handleChunkFailure('Receiver did not confirm the chunk');
+            return;
+          }
+          if (result.chunk_index !== undefined && result.chunk_index !== cIndex) {
+            handleChunkFailure('Receiver confirmed a different chunk');
+            return;
+          }
+          // New receivers can report the next expected chunk after a restart
+          // or duplicate retry. Validate the additive hint before using it;
+          // otherwise retain the legacy one-chunk-at-a-time behavior.
+          const reportedNext = result.next_chunk ?? result.resume_from ?? result.next;
+          if (reportedNext !== undefined) {
+            const parsedNext = Number(reportedNext);
+            if (!Number.isSafeInteger(parsedNext) || parsedNext < cIndex + 1 ||
+                parsedNext > activeTransfer.totalChunks) {
+              handleChunkFailure('Receiver returned an invalid next chunk');
+              return;
+            }
+            activeTransfer.chunkIndex = parsedNext;
+          } else {
+            activeTransfer.chunkIndex++;
+          }
+          // Only a valid acknowledgement restores the retry budget.
+          activeTransfer.retryCount = 0;
           if (activeTransfer.chunkIndex < activeTransfer.totalChunks) {
             if (!activeTransfer.isPaused && !activeTransfer.isCancelled) {
               uploadNextChunk();
             }
           } else {
-            // Upload Completed!
-            onUploadCompleted(xhr.responseText);
+            if (result.status !== 'completed' || result.size !== file.size || !/^[0-9a-f]{64}$/.test(result.sha256 || '')) {
+              failActiveTransfer('Receiver did not verify the complete file.');
+              return;
+            }
+            activeTransfer.file.serverResult = result;
+            activeTransfer.uploadedBytes += activeTransfer.file.size;
+            activeTransfer.completedFiles++;
+            activeTransfer.fileIndex++;
+            if (activeTransfer.fileIndex < activeTransfer.files.length) {
+              activeTransfer.file = activeTransfer.files[activeTransfer.fileIndex];
+              activeTransfer.id = newTransferId();
+              activeTransfer.chunkIndex = 0;
+              activeTransfer.totalChunks = getChunkCount(activeTransfer.file.size, activeTransfer.chunkSize);
+              hudFileName.textContent = activeTransfer.file.name;
+              uploadNextChunk();
+            } else {
+              onUploadCompleted(JSON.stringify({status: 'success', count: activeTransfer.files.length,
+                files: activeTransfer.files.map(item => item.serverResult.filename),
+                bumped: activeTransfer.files.some(item => item.serverResult.bumped)}));
+            }
           }
         } else {
           handleChunkFailure(`Server HTTP ${xhr.status}`);
@@ -1476,10 +1672,18 @@
 
       const endpointUrl = (targetBase ? targetBase.replace(/\/+$/, '') : '') + '/api/upload_chunk';
       xhr.open('POST', endpointUrl, true);
-      xhr.send(formData);
+      xhr.setRequestHeader('X-AirFlick-Token', pairingToken);
+      sha256Hex(chunkBlob).then(hash => {
+        if (!isCurrent()) return;
+        formData.set('chunk_sha256', hash);
+        xhr.send(formData);
+      }).catch(() => {
+        if (isCurrent()) failActiveTransfer('This browser cannot verify transfer chunks securely.');
+      });
     }
 
     function toggleTransferPause() {
+      if (!activeTransfer.isRunning || activeTransfer.completedFiles === activeTransfer.files.length) return;
       if (activeTransfer.isPaused) {
         // Resume
         activeTransfer.isPaused = false;
@@ -1487,6 +1691,7 @@
         hudPauseBtn.style.background = 'rgba(255, 255, 255, 0.1)';
         hudSpeed.textContent = 'Resuming...';
         setStatus('Resuming transfer... 🚀', 'success');
+        if (activeTransfer.currentXhr) activeTransfer.currentXhr = null;
         uploadNextChunk();
       } else {
         // Pause
@@ -1502,6 +1707,8 @@
     }
 
     function cancelActiveTransfer() {
+      if (!activeTransfer.isRunning || activeTransfer.completedFiles === activeTransfer.files.length) return;
+      activeTransfer.isRunning = false;
       activeTransfer.isCancelled = true;
       if (activeTransfer.currentXhr) {
         activeTransfer.currentXhr.abort();
@@ -1509,12 +1716,11 @@
 
       // Notify server to clean up partial file
       if (activeTransfer.id && activeTransfer.file) {
-        const cancelToken = localStorage.getItem('airflick_token') || '';
         fetch((apiBase || '') + '/api/upload_cancel', {
           method: 'POST',
           headers: { 
             'Content-Type': 'application/json',
-            'X-AirFlick-Token': cancelToken
+            'X-AirFlick-Token': pairingToken
           },
           body: JSON.stringify({ transfer_id: activeTransfer.id, filename: activeTransfer.file.name })
         }).catch(() => {});
@@ -1526,26 +1732,52 @@
       if (navigator.vibrate) navigator.vibrate(30);
     }
 
+    function failActiveTransfer(message) {
+      activeTransfer.isRunning = false;
+      activeTransfer.isPaused = false;
+      if (activeTransfer.currentXhr && activeTransfer.currentXhr.readyState !== XMLHttpRequest.DONE) {
+        activeTransfer.currentXhr.abort();
+      }
+      setStatus(message, 'error');
+      resetCardPosition(true);
+      transferHud.classList.remove('visible');
+    }
+
+    function newTransferId() {
+      return Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
+    }
+
     function onUploadCompleted(responseJson) {
       hudProgressFill.style.width = '100%';
       hudSpeed.textContent = '✓ 100%';
       playSuccessChime();
 
       let isBumped = false;
+      const files = activeTransfer.files || [activeTransfer.file];
       try {
         const data = JSON.parse(responseJson);
+        if (data.status !== 'success' || data.count !== files.length || data.files.length !== files.length) {
+          throw new Error('Receiver response did not include every file');
+        }
         isBumped = data.bumped;
-      } catch(e){}
+      } catch(e) {
+        failActiveTransfer('The receiver did not confirm every selected file.');
+        return;
+      }
 
       if (isBumped) {
         setStatus('⚡ Refreshed existing file to top of Desktop!', 'success');
       } else {
-        setStatus(`✓ Dropped "${activeTransfer.file.name}" onto Desktop!`, 'success');
+        setStatus(files.length > 1 ? `✓ Dropped all ${files.length} files onto Desktop!` : `✓ Dropped "${activeTransfer.file.name}" onto Desktop!`, 'success');
       }
 
       if (navigator.vibrate) navigator.vibrate([35, 60, 35]);
 
+      const completed = activeTransfer;
+      completed.currentXhr = null;
       setTimeout(() => {
+        if (activeTransfer !== completed || !completed.isRunning) return;
+        completed.isRunning = false;
         transferHud.classList.remove('visible');
         resetFileState();
       }, 400);
@@ -1565,7 +1797,7 @@
         </svg>
       `;
       cardTitle.textContent = 'Tap to Choose File';
-      cardDesc.textContent = 'Any photo, 4K video, ZIP, APK (Up to 15 GB)';
+      cardDesc.textContent = 'Any photo, video, or file';
       extBadge.style.display = 'none';
       fileName.textContent = 'Flick another file';
       fileHint.textContent = 'Multi-select ready • Zero Lag';
@@ -1591,6 +1823,92 @@
 
     const GIST_ENDPOINT_RAW = "https://gist.githubusercontent.com/k39139215-gif/13a26c30b2be5b27f84af379b343397a/raw/endpoint.txt";
     let apiBase = localStorage.getItem('airflick_api') || "";
+    // Installed home-screen shortcuts do not share sessionStorage with the
+    // browser tab that scanned the QR. Keep the validated bearer token in the
+    // same local origin so a one-time QR pairing survives app restarts.
+    let pairingToken = localStorage.getItem('airflick_token') || sessionStorage.getItem('airflick_token') || '';
+    let mdnsBase = localStorage.getItem('airflick_mdns') || '';
+
+    // QR pairing uses a URL fragment, which the browser never sends to the
+    // server. Remove it from the visible history and retain it in this session.
+    if (window.location.hash.startsWith('#token=')) {
+      pairingToken = decodeURIComponent(window.location.hash.slice(7));
+      if (/^[0-9a-f]{64}$/.test(pairingToken)) {
+        localStorage.setItem('airflick_token', pairingToken);
+        sessionStorage.setItem('airflick_token', pairingToken);
+      } else {
+        pairingToken = '';
+        localStorage.removeItem('airflick_token');
+        sessionStorage.removeItem('airflick_token');
+      }
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    // Migrate a token retained by older builds when the user upgrades to the
+    // installed shortcut flow.
+    if (/^[0-9a-f]{64}$/.test(pairingToken)) {
+      localStorage.setItem('airflick_token', pairingToken);
+      sessionStorage.setItem('airflick_token', pairingToken);
+    }
+
+    function normalizeEndpoint(value) {
+      if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return '';
+      return value.replace(/\/+$/, '');
+    }
+
+    function rememberConnection(info, endpoint) {
+      const advertisedMdns = normalizeEndpoint(info && info.mdns_available ? info.mdns_url : '');
+      if (advertisedMdns) {
+        mdnsBase = advertisedMdns;
+        localStorage.setItem('airflick_mdns', mdnsBase);
+      }
+      const normalized = normalizeEndpoint(endpoint);
+      if (normalized) {
+        apiBase = normalized;
+        localStorage.setItem('airflick_api', apiBase);
+      }
+    }
+
+    function connectionCandidates(preferred) {
+      // After a DHCP/network change the cached numeric IP is the least useful
+      // candidate. Prefer the stable mDNS name, then fall back to the old IP
+      // and the current page origin for legacy receivers.
+      const candidates = preferred && normalizeEndpoint(preferred) !== mdnsBase
+        ? [mdnsBase, preferred, apiBase]
+        : [preferred, mdnsBase, apiBase];
+      if (isLocalEndpoint(window.location.hostname)) candidates.push(window.location.origin);
+      return [...new Set(candidates.map(normalizeEndpoint).filter(Boolean))];
+    }
+
+    async function refreshLocalConnection(failedEndpoint, isCurrent = () => true) {
+      for (const candidate of connectionCandidates(failedEndpoint)) {
+        if (!isCurrent()) return false;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        try {
+          const response = await fetch(candidate + '/api/tunnel_info', { cache: 'no-store', signal: controller.signal });
+          if (response.ok) {
+            const info = await response.json();
+            if (!isCurrent()) return false;
+            rememberConnection(info, candidate);
+            applyChunkNegotiation(info);
+            return true;
+          }
+        } catch (_error) {
+          // Try the stable mDNS endpoint after a DHCP/IP change.
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      return false;
+    }
+
+    async function recoverAfterNetworkChange(failedEndpoint, isCurrent) {
+      hudSpeed.textContent = 'Reconnecting…';
+      setStatus('Network changed. Reconnecting to this laptop…', 'warning');
+      const connected = await refreshLocalConnection(failedEndpoint, isCurrent);
+      if (connected && isCurrent()) setStatus('Reconnected. Resuming transfer…', 'success');
+      return connected;
+    }
 
     async function initServerConnection() {
       const badgeText = document.getElementById('targetPc');
@@ -1602,6 +1920,22 @@
         if (badgeDot) {
           badgeDot.style.background = '#34d399';
           badgeDot.style.boxShadow = '0 0 10px #34d399';
+        }
+        // Existing endpoint, optional additive negotiation. Any failure keeps
+        // the browser on the legacy 2 MiB path so offline use is unaffected.
+        try {
+          const response = await fetch(apiBase + '/api/tunnel_info', { cache: 'no-store' });
+          if (response.ok) {
+            const info = await response.json();
+            rememberConnection(info, apiBase);
+            applyChunkNegotiation(info);
+          } else applyChunkNegotiation(null);
+        } catch (_error) {
+          // The installed shortcut may still have been opened from the old
+          // DHCP address. Reconnect through the remembered stable mDNS name
+          // before declaring the local receiver unavailable.
+          const recovered = await refreshLocalConnection(apiBase);
+          if (!recovered) applyChunkNegotiation(null);
         }
         return;
       }
@@ -1615,28 +1949,47 @@
         }
       }
 
-      // Fetch live tunnel endpoint from Gist
-      try {
-        const res = await fetch(GIST_ENDPOINT_RAW + "?t=" + Date.now(), { cache: "no-store" });
-        if (res.ok) {
-          const liveUrl = (await res.text()).trim();
-          if (liveUrl.startsWith("https://")) {
-            apiBase = liveUrl;
-            localStorage.setItem('airflick_api', apiBase);
-            if (badgeText) badgeText.textContent = 'Connected to Windows PC';
-            if (badgeDot) {
-              badgeDot.style.background = '#34d399';
-              badgeDot.style.boxShadow = '0 0 10px #34d399';
+      // Public discovery is optional and used only by the hosted sender.
+      if (window.location.hostname.includes('github.io')) {
+        try {
+          const res = await fetch(GIST_ENDPOINT_RAW + "?t=" + Date.now(), { cache: "no-store" });
+          if (res.ok) {
+            const liveUrl = (await res.text()).trim();
+            if (/^https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com$/.test(liveUrl)) {
+              apiBase = liveUrl;
+              localStorage.setItem('airflick_api', apiBase);
+              if (badgeText) badgeText.textContent = 'Optional remote tunnel';
+              if (badgeDot) badgeDot.style.background = '#fbbf24';
             }
-            // Pre-warm the TLS handshake with the server for 0ms flick latency
-            fetch(apiBase + '/api/tunnel_info', { mode: 'cors', cache: 'no-store' }).catch(() => {});
           }
+        } catch (_err) {
+          if (badgeText) badgeText.textContent = 'Open the local laptop URL to transfer offline';
         }
-      } catch (err) {
-        console.warn("Endpoint sync note:", err);
+      }
+
+      // Query the same existing endpoint when a cached or optional tunnel is
+      // known. Older servers and CORS failures fall back to 2 MiB.
+      if (apiBase) {
+        try {
+          const response = await fetch(apiBase.replace(/\/+$/, '') + '/api/tunnel_info', { cache: 'no-store' });
+          if (response.ok) {
+            const info = await response.json();
+            rememberConnection(info, apiBase);
+            applyChunkNegotiation(info);
+          }
+          else applyChunkNegotiation(null);
+        } catch (_error) {
+          applyChunkNegotiation(null);
+        }
+      } else {
+        applyChunkNegotiation(null);
       }
     }
     initServerConnection();
+    setStatus(pairingToken
+      ? 'Paired with this laptop • Reopen this shortcut for future transfers'
+      : 'Scan the laptop QR once, then install this shortcut to reconnect',
+      pairingToken ? 'success' : '');
 
     // PWA 1-Tap Install Management (Zero-QR flow)
     let deferredInstallPrompt = null;
@@ -1690,10 +2043,10 @@
       dismissPwaBanner();
     }
 
-    // Register Service Worker for true offline PWA support
+    // Register Service Worker for app-shell support. The active receiver is still contacted over the local network; cached HTML never replaces it.
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('sw.js?v=10').catch((err) => console.log('SW registration note:', err));
+        navigator.serviceWorker.register('sw.js?v=11').catch((err) => console.log('SW registration note:', err));
       });
     }
   </script>

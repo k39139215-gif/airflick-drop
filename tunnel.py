@@ -20,7 +20,7 @@ DOWNLOAD_URLS = {
 }
 
 def ensure_cloudflared():
-    """Ensures cloudflared executable is available. Downloads if missing."""
+    """Resolve the optional tunnel client without network activity during startup."""
     # Check if in BIN_DIR
     if os.path.exists(CLOUDFLARED_EXE):
         return CLOUDFLARED_EXE
@@ -30,22 +30,7 @@ def ensure_cloudflared():
     if path_bin:
         return path_bin
 
-    # Auto-download
-    os.makedirs(BIN_DIR, exist_ok=True)
-    platform_key = sys.platform if sys.platform in DOWNLOAD_URLS else "linux"
-    download_url = DOWNLOAD_URLS[platform_key]
-    print(f"[Tunnel] Downloading cloudflared for initial setup from {download_url}...")
-    try:
-        temp_path = CLOUDFLARED_EXE + ".tmp"
-        urllib.request.urlretrieve(download_url, temp_path)
-        if sys.platform != "win32":
-            os.chmod(temp_path, 0o755)
-        os.replace(temp_path, CLOUDFLARED_EXE)
-        print(f"[Tunnel] cloudflared downloaded successfully to {CLOUDFLARED_EXE}")
-        return CLOUDFLARED_EXE
-    except Exception as e:
-        print(f"[Tunnel] Error downloading cloudflared: {e}")
-        return None
+    return None
 
 GIST_ENDPOINT_ID = "13a26c30b2be5b27f84af379b343397a"
 
@@ -122,7 +107,8 @@ class CloudflareTunnel:
                                 except Exception:
                                     pass
                                 print(f"\n[AirFlick Cloudflare Tunnel] Live HTTPS URL: {self.public_url}")
-                                sync_endpoint_to_gist(self.public_url)
+                                if os.environ.get("AIRFLICK_GIST_SYNC", "").lower() == "true":
+                                    sync_endpoint_to_gist(self.public_url)
                                 if self.callback_on_url:
                                     self.callback_on_url(self.public_url)
                 except Exception as e:

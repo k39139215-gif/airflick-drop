@@ -10,6 +10,11 @@ import qrcode
 from PIL import Image
 
 try:
+    import psutil
+except ImportError:
+    psutil = None
+
+try:
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8')
 except Exception:
@@ -35,10 +40,56 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
-from server import run_server, get_lan_ip, start_mdns_broadcast, DESKTOP_DIR, DEVICE_TOKEN
-from autostart import enable_autostart, disable_autostart, is_autostart_enabled
+from server import (run_server, get_lan_ip, get_lan_ips, start_mdns_broadcast,
+                    stop_mdns_broadcast, DESKTOP_DIR, DEVICE_TOKEN, DEFAULT_PORT)
+from autostart import enable_autostart, disable_autostart, is_autostart_enabled, get_windows_startup_file
 
-LOCAL_SERVER_NAME = "airflick_drop_single_instance_lock"
+LOCAL_SERVER_NAME = "airflick_drop_single_instance_lock_v2"
+
+
+def get_configured_server_port():
+    """Use the existing port by default and allow an explicit local override."""
+    try:
+        port = int(os.environ.get("AIRFLICK_PORT", str(DEFAULT_PORT)).strip())
+    except (AttributeError, ValueError):
+        return DEFAULT_PORT
+    return port if 1 <= port <= 65535 else DEFAULT_PORT
+
+
+def available_alternate_port(preferred):
+    """Try nearby ports, then ask Windows for an available port."""
+    for candidate in [*range(preferred + 1, min(preferred + 11, 65536)), 0]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("0.0.0.0", candidate))
+            except OSError:
+                if candidate == 0:
+                    raise
+                continue
+            return probe.getsockname()[1]
+
+
+def receiver_info_is_current(info, port):
+    return (
+        isinstance(info, dict)
+        and info.get("port") == port
+        and isinstance(info.get("preferred_chunk_size"), int)
+        and info.get("transfer_profile") in {"fast", "conservative"}
+    )
+
+
+def is_airflick_process(process, project_dir):
+    """Require both the AirFlick entrypoint and checkout cwd before stopping a listener."""
+    try:
+        executable = (process.exe() or "").lower()
+        arguments = [str(argument).lower() for argument in process.cmdline()]
+        process_dir = os.path.normcase(os.path.abspath(process.cwd()))
+        expected_dir = os.path.normcase(os.path.abspath(project_dir))
+    except (OSError, AttributeError):
+        return False
+    if not executable.endswith(("\\python.exe", "\\pythonw.exe")) or process_dir != expected_dir:
+        return False
+    return any(os.path.basename(argument) in {"main_window.py", "server.py"} for argument in arguments)
 
 class ServerBridge(QObject):
     file_received = pyqtSignal(str, str, int, bool)
@@ -50,9 +101,11 @@ class AirFlickMainWindow(QMainWindow):
         self.setWindowTitle("AirFlick Drop • Mobile to Desktop")
         self.setFixedSize(500, 750)
         
-        # Ensure silent startup is automatically registered on this machine
+        # A different installed checkout may already own the startup entry.
         try:
-            enable_autostart()
+            startup = get_windows_startup_file() if sys.platform == "win32" else None
+            if not startup or not os.path.exists(startup) or is_autostart_enabled():
+                enable_autostart()
         except Exception as e:
             print(f"[AirFlick] Autostart notice: {e}")
         
@@ -61,10 +114,13 @@ class AirFlickMainWindow(QMainWindow):
             self.setWindowIcon(QIcon(icon_path))
 
         self.lan_ip = get_lan_ip()
+        self.lan_ips = get_lan_ips()
         self.hostname = socket.gethostname()
-        self.port = 5050
-        self.lan_url = f"http://{self.lan_ip}:{self.port}"
+        self.port = get_configured_server_port()
+        self._select_receiver()
+        self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
         self.mdns_url = f"http://{self.hostname}.local:{self.port}"
+        self.mdns_available = False
         self.tunnel_url = None
         self.current_mode = "lan"  # 100% Offline Local & Mobile Hotspot mode
         self.server_url = self.lan_url
@@ -77,9 +133,17 @@ class AirFlickMainWindow(QMainWindow):
         self.is_quitting = False
 
         self._init_single_instance_server()
+        # Advertise the stable local hostname before the first QR is rendered.
+        # When the network later assigns a new IP, the installed shortcut keeps
+        # using this hostname and mDNS resolves it to the new address.
+        try:
+            self.mdns_available = bool(start_mdns_broadcast(self.port)[0])
+        except Exception:
+            self.mdns_available = False
         self._init_ui()
         self._init_tray()
-        self._start_server_and_tunnel()
+        if not self.attached:
+            self._start_server_and_tunnel()
 
     def _init_single_instance_server(self):
         self.local_server = QLocalServer(self)
@@ -206,7 +270,7 @@ class AirFlickMainWindow(QMainWindow):
         qr_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         qr_layout.setSpacing(10)
 
-        instr = QLabel("Scan with iPhone or Android Camera to connect:", self)
+        instr = QLabel("Scan once • Install the shortcut to reconnect without QR", self)
         instr.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 500;")
         qr_layout.addWidget(instr, alignment=Qt.AlignmentFlag.AlignCenter)
 
@@ -259,7 +323,7 @@ class AirFlickMainWindow(QMainWindow):
 
         qr_layout.addLayout(mdns_box)
 
-        self.hint_label = QLabel("Connect Phone & Laptop to Hotspot/Wi-Fi • Zero Data • 100+ MB/s", self)
+        self.hint_label = QLabel("Connect Phone & Laptop to the same hotspot or Wi-Fi network", self)
         self.hint_label.setStyleSheet("color: #64748b; font-size: 11px;")
         qr_layout.addWidget(self.hint_label, alignment=Qt.AlignmentFlag.AlignCenter)
 
@@ -349,26 +413,35 @@ class AirFlickMainWindow(QMainWindow):
         self.update_active_view()
 
     def update_active_view(self):
-        self.server_url = self.lan_url
-        self.url_label.setText(self.lan_url)
+        self.server_url = self.mdns_url if self.mdns_available and self.port == DEFAULT_PORT else self.lan_url
+        self.url_label.setText(self.server_url or "Connect to Wi-Fi or a hotspot")
         if hasattr(self, 'mdns_label'):
-            self.mdns_label.setText(f"Permanent Hostname: {self.mdns_url}")
+            self.mdns_label.setText(f"Local hostname: {self.mdns_url}" if self.mdns_available else "Use the Wi-Fi address above")
         if hasattr(self, 'hint_label'):
-            self.hint_label.setText("Connect Phone & Laptop to Hotspot/Wi-Fi • Zero Data • 100+ MB/s")
-        self._generate_qr_code(self.lan_url)
+            self.hint_label.setText("Connect Phone & Laptop to the same hotspot or Wi-Fi network")
+            available = ", ".join(self.lan_ips) if getattr(self, "lan_ips", None) else "No IPv4 interface detected"
+            self.hint_label.setToolTip(f"Detected IPv4 addresses: {available}. Allow AirFlick Drop through Windows Defender Firewall on private networks only.")
+        # The pairing key stays in the URL fragment: browsers never send it to
+        # the server in an HTTP request or Referer header.
+        if self.server_url:
+            self._generate_qr_code(f"{self.server_url}/#token={DEVICE_TOKEN}")
+        else:
+            self.qr_label.clear()
 
         if hasattr(self, 'tray_icon') and self.tray_icon:
             self.tray_icon.setToolTip(f"AirFlick Drop • Ready\n{self.server_url}")
 
     def _generate_qr_code(self, target_url):
         qr = qrcode.QRCode(
-            version=1,
+            version=None,
             error_correction=qrcode.constants.ERROR_CORRECT_M,
-            box_size=6,
-            border=2,
+            box_size=1,
+            border=4,
         )
         qr.add_data(target_url)
         qr.make(fit=True)
+        # Keep whole modules and the quiet zone inside the label's padding.
+        qr.box_size = max(1, (self.qr_label.width() - 12) // (qr.modules_count + 2 * qr.border))
         img = qr.make_image(fill_color="black", back_color="white")
         
         buffer = io.BytesIO()
@@ -383,46 +456,90 @@ class AirFlickMainWindow(QMainWindow):
 
     def periodic_sync(self):
         # 1. Check if LAN IP has changed (e.g. connected to mobile hotspot or switched Wi-Fi)
+        previous_ips = set(self.lan_ips) if hasattr(self, "lan_ips") else set()
+        self.lan_ips = get_lan_ips()
         current_ip = get_lan_ip()
-        if current_ip and current_ip != self.lan_ip:
+        if current_ip != self.lan_ip or previous_ips != set(self.lan_ips):
             print(f"[AirFlick] Network change detected: {self.lan_ip} -> {current_ip}")
             self.lan_ip = current_ip
-            self.lan_url = f"http://{self.lan_ip}:{self.port}"
+            self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
+            self.mdns_available = bool(start_mdns_broadcast(self.port)[0])
             self.update_active_view()
-            try:
-                start_mdns_broadcast(self.port)
-            except Exception:
-                pass
 
-    def _start_server_and_tunnel(self):
-        # Check if server is already running
+    def _select_receiver(self):
+        self.attached = False
+        # Reuse only a receiver that advertises the current additive protocol.
+        # Older builds also used port 5050 and otherwise silently bypass the
+        # fast chunk negotiation and reconnect behavior.
         server_alive = False
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if s.connect_ex(('127.0.0.1', self.port)) == 0:
                 server_alive = True
 
         if server_alive:
-            print(f"[AirFlick GUI] Server already alive on port {self.port}. Attached cleanly.")
-        else:
-            def server_callback(path, name, count=1, existed=False):
-                self.bridge.file_received.emit(path, name, count, existed)
+            compatible = False
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{self.port}/api/tunnel_info", timeout=1.5) as response:
+                    info = json.loads(response.read().decode("utf-8"))
+                compatible = receiver_info_is_current(info, self.port)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
 
-            # Start purely offline local server (enable_tunnel=False)
-            t = threading.Thread(
-                target=run_server, 
-                args=(server_callback, self.port, False), 
-                daemon=True
-            )
-            t.start()
+            # Replace only a verifiable AirFlick Python listener. Never kill an
+            # unrelated application that happens to own port 5050.
+            stopped = False
+            if psutil is not None:
+                try:
+                    for connection in psutil.net_connections(kind="tcp"):
+                        if connection.status != psutil.CONN_LISTEN or not connection.laddr:
+                            continue
+                        if connection.laddr.port != self.port or not connection.pid:
+                            continue
+                        process = psutil.Process(connection.pid)
+                        if is_airflick_process(process, os.path.dirname(os.path.abspath(__file__))):
+                            if compatible:
+                                self.attached = True
+                                return
+                            process.terminate()
+                            try:
+                                process.wait(timeout=3)
+                            except psutil.TimeoutExpired:
+                                process.kill()
+                                process.wait(timeout=3)
+                            stopped = True
+                        break
+                except (OSError, psutil.Error):
+                    stopped = False
+
+            if stopped:
+                print(f"[AirFlick GUI] Replaced legacy receiver on port {self.port} with the current build.")
+            else:
+                self.port = available_alternate_port(self.port)
+                print(f"[AirFlick GUI] Existing listener left running. Using port {self.port}.")
+
+    def _start_server_and_tunnel(self):
+        def server_callback(path, name, count=1, existed=False):
+            self.bridge.file_received.emit(path, name, count, existed)
+
+        # Start purely offline local server (enable_tunnel=False).
+        t = threading.Thread(
+            target=run_server,
+            args=(server_callback, self.port, False),
+            kwargs={"advertise": False},
+            daemon=True
+        )
+        t.start()
 
     def refresh_all_connections(self):
+        self.lan_ips = get_lan_ips()
         self.lan_ip = get_lan_ip()
-        self.lan_url = f"http://{self.lan_ip}:{self.port}"
-        self.update_active_view()
+        self.lan_url = f"http://{self.lan_ip}:{self.port}" if self.lan_ip else ""
         try:
-            start_mdns_broadcast(self.port)
+            self.mdns_available = bool(start_mdns_broadcast(self.port)[0])
         except Exception:
-            pass
+            self.mdns_available = False
+        self.update_active_view()
         if hasattr(self, 'tray_icon') and self.tray_icon:
             self.tray_icon.showMessage("AirFlick", f"IP Updated: {self.lan_ip}", QSystemTrayIcon.MessageIcon.Information, 1000)
 
@@ -454,7 +571,7 @@ class AirFlickMainWindow(QMainWindow):
         self.tray_icon.setToolTip(f"AirFlick Drop • Ready\n{self.server_url}")
 
         tray_menu = QMenu()
-        show_action = QAction("Open AirFlick (QR Code)", self)
+        show_action = QAction("Open AirFlick (Pair once)", self)
         show_action.triggered.connect(self.show_and_activate)
         tray_menu.addAction(show_action)
 
@@ -524,6 +641,7 @@ class AirFlickMainWindow(QMainWindow):
 
     def force_quit(self):
         self.is_quitting = True
+        stop_mdns_broadcast()
         if self.local_tunnel:
             self.local_tunnel.stop()
         QApplication.quit()

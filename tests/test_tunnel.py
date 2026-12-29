@@ -1,15 +1,16 @@
 import os
 import sys
-import pytest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tunnel import CloudflareTunnel, ensure_cloudflared
 
 def test_cloudflared_binary_availability():
-    """Ensures cloudflared executable can be located or resolved."""
-    exe = ensure_cloudflared()
-    assert exe is not None
-    assert os.path.exists(exe)
+    """A missing optional tunnel binary does not download during offline tests."""
+    with patch("os.path.exists", return_value=False), patch("shutil.which", return_value=None), \
+            patch("tunnel.urllib.request.urlretrieve") as download:
+        assert ensure_cloudflared() is None
+        download.assert_not_called()
 
 def test_tunnel_instance_initialization():
     """Ensures CloudflareTunnel initializes with default port."""

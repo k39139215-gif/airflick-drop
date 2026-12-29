@@ -1,28 +1,39 @@
 @echo off
+setlocal
 title AirFlick Drop - Mobile to Desktop
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 
 echo ==============================================================
 echo   AIRFLICK DROP - Mobile to PC Gesture File Transfer
 echo ==============================================================
 echo.
 
-:: Automatically verify and install dependencies if missing
-python -c "import flask, werkzeug, PyQt6, qrcode, PIL" >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [AirFlick] First time run detected! Installing required packages...
-    pip install -r requirements.txt
-    if %errorlevel% neq 0 (
-        echo [ERROR] Failed to install dependencies. Please ensure Python is installed.
-        pause
-        exit /b 1
-    )
+set "PY=%~dp0.venv\Scripts\python.exe"
+set "PYW=%~dp0.venv\Scripts\pythonw.exe"
+if not exist "%~dp0main_window.py" goto failed
+if not exist "%~dp0requirements.txt" goto failed
+if not exist "%PY%" (
+    python -m venv "%~dp0.venv" || goto failed
+)
+if not exist "%PYW%" goto failed
+"%PY%" -c "import sys; sys.exit(sys.version_info < (3, 11))" || goto failed
+call :check_deps >nul 2>&1
+if errorlevel 1 (
+    echo [AirFlick] Installing required packages in .venv...
+    "%PY%" -m pip install -r "%~dp0requirements.txt" || goto failed
+    call :check_deps || goto failed
 )
 
-:: Automatically install silent startup on this computer
-python -c "import autostart; autostart.enable_autostart()" >nul 2>&1
-
-:: Launch companion app
 echo [AirFlick] Starting AirFlick companion...
-start "" pythonw main_window.py
-exit
+if not defined AIRFLICK_TRANSFER_PROFILE set "AIRFLICK_TRANSFER_PROFILE=fast"
+if not defined AIRFLICK_FAST_CHUNK_SIZE set "AIRFLICK_FAST_CHUNK_SIZE=8388608"
+start "" "%PYW%" "%~dp0main_window.py" || goto failed
+exit /b 0
+
+:check_deps
+"%PY%" -c "import flask, werkzeug, PyQt6.QtWidgets, PyQt6.QtNetwork, qrcode, PIL.Image, psutil, waitress, zeroconf"
+exit /b %errorlevel%
+
+:failed
+echo [ERROR] Check Python 3.11+, the project files and .venv dependencies above.
+exit /b 1
