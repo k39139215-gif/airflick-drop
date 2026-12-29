@@ -15,8 +15,10 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+from contextlib import closing
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import psutil
 
@@ -57,7 +59,16 @@ def find_port():
         return probe.getsockname()[1]
 
 
-def multipart(url, token, transfer_id, filename, index, total_chunks, total_size, chunk, digest, chunk_size):
+def send_chunk(connection, raw, token, transfer_id, filename, index, total_chunks, total_size, chunk, digest, chunk_size):
+    if raw:
+        metadata = dict(transfer_id=transfer_id, filename=filename, chunk_index=index,
+                        total_chunks=total_chunks, total_size=total_size, chunk_size=chunk_size,
+                        chunk_sha256=digest)
+        connection.request("POST", "/api/upload_chunk", chunk, {
+            "Content-Type": "application/octet-stream", "X-AirFlick-Token": token,
+            "X-AirFlick-Meta": quote(json.dumps(metadata, separators=(",", ":"))),
+        })
+        return read_response(connection)
     boundary = "----AirFlickBenchmarkBoundary7MA4YWxkTrZu0gW"
     parts = bytearray()
     for name, value in [("transfer_id", transfer_id), ("filename", filename),
@@ -68,10 +79,16 @@ def multipart(url, token, transfer_id, filename, index, total_chunks, total_size
     parts.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chunk\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode())
     parts.extend(chunk)
     parts.extend(f"\r\n--{boundary}--\r\n".encode())
-    request = urllib.request.Request(url, bytes(parts), {
+    connection.request("POST", "/api/upload_chunk", parts, {
         "Content-Type": f"multipart/form-data; boundary={boundary}", "X-AirFlick-Token": token,
     })
-    with urllib.request.urlopen(request, timeout=600) as response:
+    return read_response(connection)
+
+
+def read_response(connection):
+    with connection.getresponse() as response:
+        if response.status != 200:
+            raise RuntimeError(f"Receiver returned HTTP {response.status}")
         return json.load(response)
 
 
@@ -92,7 +109,7 @@ def sample_process(process, stop, samples):
             return
 
 
-def run_trial(base_url, token, receive_dir, source, size, proc, chunk_size, profile):
+def run_trial(base_url, token, receive_dir, source, size, proc, chunk_size, profile, transport="auto"):
     samples, stop = [], threading.Event()
     before_io, before_net, before_cpu = proc.io_counters(), psutil.net_io_counters(), proc.cpu_times()
     sampler = threading.Thread(target=sample_process, args=(proc, stop, samples), daemon=True)
@@ -100,22 +117,31 @@ def run_trial(base_url, token, receive_dir, source, size, proc, chunk_size, prof
     transfer_id = os.urandom(16).hex()
     count = max(1, (size + chunk_size - 1) // chunk_size)
     rates = []
-    started = time.perf_counter()
-    with source.open("rb") as handle:
-        for index in range(count):
-            data = handle.read(chunk_size)
-            chunk_started = time.perf_counter()
-            response = multipart(base_url + "/api/upload_chunk", token, transfer_id, source.name,
-                                 index, count, size, data, hashlib.sha256(data).hexdigest(), chunk_size)
-            expected = "completed" if index == count - 1 else "chunk_saved"
-            if response.get("status") != expected:
-                raise RuntimeError(f"Unexpected response for chunk {index}: {response}")
-            chunk_duration = time.perf_counter() - chunk_started
-            if chunk_duration:
-                rates.append(len(data) / chunk_duration / 1_000_000)
-    duration = time.perf_counter() - started
-    stop.set()
-    sampler.join(timeout=2)
+    connection = HTTPConnection(urlsplit(base_url).netloc, timeout=600)
+    try:
+        with closing(connection), source.open("rb") as handle:
+            connection.request("GET", "/api/tunnel_info")
+            info = read_response(connection)
+            raw = transport == "auto" and info.get("raw_chunks") is True
+            sock = connection.sock
+            started = time.perf_counter()
+            for index in range(count):
+                data = handle.read(chunk_size)
+                chunk_started = time.perf_counter()
+                response = send_chunk(connection, raw, token, transfer_id, source.name,
+                                     index, count, size, data, hashlib.sha256(data).hexdigest(), chunk_size)
+                if connection.sock is not sock or sock is None:
+                    raise RuntimeError("Expected HTTP/1.1 connection reuse")
+                expected = "completed" if index == count - 1 else "chunk_saved"
+                if response.get("status") != expected:
+                    raise RuntimeError(f"Unexpected response for chunk {index}: {response}")
+                chunk_duration = time.perf_counter() - chunk_started
+                if chunk_duration:
+                    rates.append(len(data) / chunk_duration / 1_000_000)
+            duration = time.perf_counter() - started
+    finally:
+        stop.set()
+        sampler.join(timeout=2)
     time.sleep(.3)
     after_io, after_net, after_cpu = proc.io_counters(), psutil.net_io_counters(), proc.cpu_times()
     destination = receive_dir / response["filename"]
@@ -142,7 +168,8 @@ def run_trial(base_url, token, receive_dir, source, size, proc, chunk_size, prof
         "network_recv_bytes": max(0, after_net.bytes_recv - before_net.bytes_recv),
         "chunk_bytes": chunk_size, "retries": 0, "failed_chunks": 0,
         "final_size_bytes": destination.stat().st_size, "source_sha256": source_hash,
-        "destination_sha256": destination_hash, "verified": source_hash == destination_hash,
+        "destination_sha256": destination_hash, "verified": source_hash == destination_hash == response.get("sha256"),
+        "notes": "Waitress HTTP/1.1 reuse, " + ("raw" if raw else "multipart"),
         "destination_filename": destination.name,
         "_raw_samples": samples,
     }
@@ -168,11 +195,12 @@ def launch_receiver(work, profile):
         process.kill()
         raise RuntimeError(f"Loopback benchmark receiver did not start: {details}")
     ready = json.loads(line)
-    return process, f"http://127.0.0.1:{port}", ready["device_token"], receive_dir, ready["chunk_size"]
+    return process, f"http://127.0.0.1:{port}", ready["device_token"], receive_dir, ready["chunk_size"], ready["pid"]
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--transport", choices=("auto", "multipart"), default="auto")
     parser.add_argument("--sizes", default=",".join(label for label, _ in SIZES))
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--profile", choices=("conservative", "fast"),
@@ -194,7 +222,7 @@ def main():
     environment["samples_file"] = str(samples_path)
     (work / f"benchmark_environment-{args.profile}.json").write_text(json.dumps(environment, indent=2), encoding="utf-8")
     enabled = {label.strip() for label in args.sizes.split(",")}
-    process, base_url, token, receive_dir, chunk_size = launch_receiver(work, args.profile)
+    process, base_url, token, receive_dir, chunk_size, receiver_pid = launch_receiver(work, args.profile)
     environment["chunk_bytes"] = chunk_size
     (work / f"benchmark_environment-{args.profile}.json").write_text(json.dumps(environment, indent=2), encoding="utf-8")
     try:
@@ -207,7 +235,7 @@ def main():
                                  "receiver_disk_write_bytes", "host_network_sent_bytes", "host_network_recv_bytes"]
                 sample_writer = csv.DictWriter(sample_file, fieldnames=sample_fields)
                 sample_writer.writeheader()
-                process_handle = psutil.Process(process.pid)
+                process_handle = psutil.Process(receiver_pid)
                 process_handle.cpu_percent(None)
                 for label, size in SIZES:
                     if label not in enabled:
@@ -223,7 +251,7 @@ def main():
                         print(f"Transferring {label} over loopback HTTP", flush=True)
                         try:
                             result = run_trial(base_url, token, receive_dir, source, size, process_handle,
-                                               chunk_size, args.profile)
+                                               chunk_size, args.profile, args.transport)
                         except KeyboardInterrupt:
                             writer.writerow({"scenario": "loopback", "label": current_label,
                                              "size_bytes": size, "chunk_bytes": chunk_size,
@@ -240,7 +268,7 @@ def main():
                             raise
                         result["label"] = current_label
                         result["attempt_status"] = "COMPLETED_VERIFIED" if result["verified"] else "HASH_MISMATCH"
-                        result["notes"] = ""
+                        result.setdefault("notes", "")
                         writer.writerow({key: result[key] for key in FIELDS})
                         output.flush()
                         for index, sample in enumerate(result["_raw_samples"]):
@@ -255,6 +283,8 @@ def main():
                                                     "host_network_recv_bytes": sample["host_network_recv_bytes"]})
                         sample_file.flush()
                         print(json.dumps({key: value for key, value in result.items() if not key.startswith("_")}), flush=True)
+                        if not result["verified"]:
+                            raise RuntimeError("Receiver or saved file did not match the source SHA-256")
                         source.unlink(missing_ok=True)
                         (receive_dir / result["destination_filename"]).unlink(missing_ok=True)
     finally:

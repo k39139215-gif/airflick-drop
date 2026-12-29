@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 try:
     import psutil
@@ -45,6 +45,9 @@ STAGING_DIR = (os.environ.get("AIRFLICK_STAGING_DIR") or
                os.path.join(APP_DATA_DIR, ".airflick-staging"))
 DEVICE_TOKEN_FILE = os.path.join(APP_DATA_DIR, "device_token")
 DEFAULT_PORT = 5050
+# Keep Waitress's per-connection spool limit. Larger reads reduce socket and
+# temporary-file calls without reserving a full chunk for every idle client.
+WAITRESS_OPTIONS = dict(threads=8, channel_timeout=600, recv_bytes=256 * 1024)
 MAX_FILE_SIZE = 15 * 1024 * 1024 * 1024
 CHUNK_SIZE = 2 * 1024 * 1024
 # Chunk sizing is negotiated as an additive multipart field.  A missing field
@@ -98,7 +101,7 @@ def get_device_token():
         # silently lose authorization after 30 days and forced a new QR scan.
         if re.fullmatch(r"[0-9a-f]{64}", token):
             return token
-    except OSError:
+    except (OSError, UnicodeError):
         pass
 
     token = secrets.token_hex(32)
@@ -228,7 +231,7 @@ def set_response_headers(response):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-AirFlick-Token"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-AirFlick-Token, X-AirFlick-Meta"
         response.headers["Access-Control-Max-Age"] = "300"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -236,7 +239,7 @@ def set_response_headers(response):
     # Local recovery may need to probe a newly assigned private IPv4 or an
     # mDNS .local hostname. CSP cannot express private IPv4 ranges, so allow
     # HTTP fetches here and let the stricter CORS allowlist gate responses.
-    response.headers["Content-Security-Policy"] = "default-src 'self' data: blob:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' http: https://gist.githubusercontent.com https://*.trycloudflare.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    response.headers["Content-Security-Policy"] = "default-src 'self' data: blob:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' http: https://gist.githubusercontent.com https://*.trycloudflare.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     return response
 
 
@@ -256,7 +259,7 @@ def options_preflight():
         return _error("Origin is not allowed", 403)
     if method and method != "POST":
         return _error("Method is not allowed", 405)
-    if requested_headers - {"content-type", "x-airflick-token"}:
+    if requested_headers - {"content-type", "x-airflick-token", "x-airflick-meta"}:
         return _error("Request headers are not allowed", 403)
     return "", 204
 
@@ -315,7 +318,7 @@ def get_lan_ips():
         if address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
             continue
         usable.append(str(address))
-    usable.sort(key=lambda ip: (ip != route_ip, ipaddress.IPv4Address(ip).is_private, ip))
+    usable.sort(key=lambda ip: (ip != route_ip, not ipaddress.IPv4Address(ip).is_private, ip))
     return usable
 
 
@@ -327,7 +330,8 @@ def get_lan_ip():
 
 def get_lan_hostname():
     """Return the stable mDNS hostname used for reconnects after DHCP changes."""
-    return socket.gethostname().replace(" ", "-") + ".local"
+    label = re.sub(r"[^a-zA-Z0-9-]+", "-", socket.gethostname().split(".")[0])[:63].strip("-")
+    return (label or "airflick") + ".local"
 
 
 @app.route("/")
@@ -360,6 +364,9 @@ def get_tunnel_info():
         "fast_chunk_size": FAST_CHUNK_SIZE,
         "max_chunk_size": MAX_NEGOTIATED_CHUNK_SIZE,
         "checkpoint_chunks": CHECKPOINT_CHUNKS,
+        "raw_chunks": True,
+        # Public continuity hint for avoiding accidental reconnects to a different PC.
+        "receiver_id": hashlib.sha256(("AirFlick receiver:" + DEVICE_TOKEN).encode()).hexdigest()[:32],
     })
 
 
@@ -669,24 +676,43 @@ def upload_chunk_api():
     """Validate sequential chunks, verify integrity, and finalize without overwrite."""
     if request.method != "POST":
         return _error("Method is not allowed", 405)
-    legacy_chunk_request = not request.form.get("chunk_size")
+    raw = request.mimetype == "application/octet-stream"
+    if raw:
+        encoded = request.headers.get("X-AirFlick-Meta", "")
+        if not encoded or len(encoded) > 8192:
+            return _error("Missing or oversized chunk metadata", 400)
+        try:
+            metadata = json.loads(unquote(encoded, errors="strict"))
+        except (ValueError, RecursionError):
+            return _error("Invalid chunk metadata", 400)
+        if not isinstance(metadata, dict) or any(type(v) not in (str, int) for v in metadata.values()):
+            return _error("Invalid chunk metadata", 400)
+    else:
+        metadata = request.form
+    if raw and type(metadata.get("chunk_size")) is not int:
+        return _error("Binary chunks require a declared chunk size", 400)
+    legacy_chunk_request = not metadata.get("chunk_size")
     # Keep the historical body limit observable to old clients.  Fast-mode
     # clients opt in with the additive chunk_size field and are allowed up to
     # MAX_NEGOTIATED_CHUNK_SIZE instead.
     if legacy_chunk_request and request.content_length and request.content_length > CHUNK_SIZE + 64 * 1024:
         return _error("Upload chunk exceeds the configured request limit", 413)
     try:
-        transfer_id = request.form.get("transfer_id", "")
-        filename = request.form.get("filename", "")
-        chunk_index = int(request.form.get("chunk_index", "-1"))
-        total_chunks = int(request.form.get("total_chunks", "0"))
-        total_size = int(request.form.get("total_size", "-1"))
-        requested_chunk_size = _parse_chunk_size(request.form.get("chunk_size"))
+        transfer_id = metadata.get("transfer_id", "")
+        filename = metadata.get("filename", "")
+        chunk_index = int(metadata.get("chunk_index", "-1"))
+        total_chunks = int(metadata.get("total_chunks", "0"))
+        total_size = int(metadata.get("total_size", "-1"))
+        requested_chunk_size = _parse_chunk_size(metadata.get("chunk_size"))
     except (TypeError, ValueError):
         return _error("Invalid transfer metadata", 400)
 
-    chunk_file = request.files.get("chunk")
-    if (not TRANSFER_ID_PATTERN.fullmatch(transfer_id) or not chunk_file or
+    expected_hash = metadata.get("chunk_sha256", "")
+    if (not isinstance(transfer_id, str) or not isinstance(filename, str) or
+            not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)):
+        return _error("Invalid transfer metadata", 400)
+    chunk_file = None if raw else request.files.get("chunk")
+    if (not TRANSFER_ID_PATTERN.fullmatch(transfer_id) or (not raw and not chunk_file) or
             chunk_index < 0 or total_chunks < 1 or total_chunks > 10000 or
             chunk_index >= total_chunks or total_size < 0 or total_size > MAX_FILE_SIZE):
         return _error("Invalid transfer metadata", 400)
@@ -698,12 +724,15 @@ def upload_chunk_api():
     if expected_chunks != total_chunks:
         return _error("Chunk count does not match declared file size", 400)
 
-    block = chunk_file.stream.read(requested_chunk_size + 1)
     expected_length = min(requested_chunk_size, max(0, total_size - chunk_index * requested_chunk_size))
+    if raw and request.content_length is not None and request.content_length != expected_length:
+        return _error("Chunk size does not match expected sequence", 400)
+    stream = request.stream if raw else chunk_file.stream
+    block = stream.read(expected_length + 1)
     if len(block) != expected_length:
         return _error("Chunk size does not match expected sequence", 400)
     digest = hashlib.sha256(block).hexdigest()
-    if not hmac.compare_digest(request.form.get("chunk_sha256", ""), digest):
+    if not hmac.compare_digest(expected_hash, digest):
         return _error("Chunk integrity check failed", 400)
 
     try:
@@ -787,9 +816,9 @@ def upload_chunk_api():
                     destination = open(transfer["path"], "r+b")
                     destination.seek(0, os.SEEK_END)
                     transfer["handle"] = destination
-                destination.seek(0, os.SEEK_END)
+                if destination.tell() != transfer["received"]:
+                    destination.seek(transfer["received"])
                 destination.write(block)
-                destination.flush()
                 transfer["digest"].update(block)
                 transfer["received"] += len(block)
                 transfer["chunk_hashes"][chunk_index] = digest
@@ -866,8 +895,10 @@ def stop_mdns_broadcast():
     # change or when the current host has no usable address.
     if current_zc:
         try:
-            current_zc.unregister_all_services()
-            current_zc.close()
+            try:
+                current_zc.unregister_all_services()
+            finally:
+                current_zc.close()
         except Exception:
             pass
     current_zc = None
@@ -884,17 +915,20 @@ def start_mdns_broadcast(port):
         if not addresses:
             return None, None
         hostname = get_lan_hostname().removesuffix(".local")
-        instance = hostname if port == DEFAULT_PORT else f"{hostname}-{port}"
+        instance = hostname[:39] if port == DEFAULT_PORT else f"{hostname[:39]}-{port}"
         info = ServiceInfo("_http._tcp.local.", f"AirFlick Drop ({instance})._http._tcp.local.",
                            addresses=addresses, port=port, properties={"path": "/"},
                            server=f"{hostname}.local.")
         zeroconf = Zeroconf()
-        zeroconf.register_service(info)
+        zeroconf.register_service(info, allow_name_change=True)
         current_zc, current_service_info = zeroconf, info
         return zeroconf, info
     except Exception:
         if zeroconf is not None:
-            zeroconf.close()
+            try:
+                zeroconf.close()
+            except OSError:
+                pass
         current_zc = None
         current_service_info = None
         app.logger.warning("Local mDNS advertisement is unavailable")
@@ -914,7 +948,7 @@ def run_server(callback=None, port=DEFAULT_PORT, enable_tunnel=False, *, adverti
         current_tunnel.start(lambda url: _set_tunnel_url(url))
     try:
         from waitress import serve
-        serve(app, host="0.0.0.0", port=port, threads=8, channel_timeout=600)
+        serve(app, host="0.0.0.0", port=port, **WAITRESS_OPTIONS)
     except ImportError:
         raise RuntimeError("Waitress is required. Run: python -m pip install -r requirements.txt") from None
 

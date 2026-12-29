@@ -35,7 +35,13 @@ AirFlick Drop provides high-velocity, cross-platform file transfers between mobi
    - Native system tray integration (`QSystemTrayIcon`).
 
 4. **`autostart.py`**:
-   - Automated registration on user machine startup (Windows `shell:startup`, macOS LaunchAgent, Linux desktop entry).
+   - Opt-in registration at sign-in. On Windows, a checkout-specific Startup script runs the current interpreter’s `pythonw.exe` with `--startup`. The checkbox recognizes and can remove an older script belonging to this checkout. It leaves other installations alone.
+
+## Local connection and upload negotiation
+
+The default QR uses the computer’s mDNS name when registration succeeds, including on an alternate port. The IP QR remains selectable. The receiver refreshes the advertisement when interfaces change and retries failed registration after 30 seconds. The phone retains its pairing per origin and removes the QR fragment from the address bar. Discovery uses credential-free requests, rejects redirects and compares a public receiver identifier derived from the random token before switching local destinations. This identifies accidental address reuse. It does not authenticate a network peer against an active attacker. Plain HTTP still requires trusted Wi-Fi.
+
+A positive `raw_chunks` capability selects an octet-stream body and a bounded, URL-encoded JSON metadata header named `X-AirFlick-Meta` on the existing upload route. Legacy senders can still post multipart data. Both paths share ordering, retry, size and checksum checks and the same checkpoint and publication logic. Waitress reads up to 256 KiB per receive call and retains its disk spool threshold. The receiver buffers one bounded chunk per active request. The sender uses WebCrypto when available or hashes large chunks in a worker, retaining digests for the current and following chunks.
 
 ## Current evidence boundary
 

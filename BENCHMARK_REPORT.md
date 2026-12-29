@@ -1,14 +1,35 @@
 # AirFlick Drop benchmark report
 
-## Scope and method
+## Home Wi-Fi tuning on December 29, 2026
 
-The current harness, `scripts/benchmark.py`, creates deterministic source files with streamed writes, transfers sequential multipart chunks to an isolated loopback receiver, samples receiver RSS/CPU and process/host I/O counters, then compares source/destination SHA-256 and final size. Loopback is not a LAN, hotspot, or mobile-device result. Units are decimal: MB/s = bytes / elapsed seconds / 1,000,000; Mbps = MB/s × 8. There was one trial per profile/size on Windows 11 (`10.0.26300`), Python 3.12.10, 12 logical CPUs, 16,396,124,160 bytes RAM. It is a measured comparison, not a repeated statistical benchmark.
+The median increased from **63.236 to 113.080 MB/s** (+78.82%) on Windows loopback. The table lists decimal MB/s in run order within each group. Each run transferred 100,000,000 bytes on one HTTP/1.1 connection with 8 MiB chunks. All ten source, server and saved-file SHA-256 values matched. No chunk failed or needed a retry.
 
-The conservative and fast rows below were run with the same current harness. Conservative uses 2 MiB chunks; fast advertises 8 MiB. Uploads remain sequential. Raw rows are in `benchmark_results.csv`; 5,792 receiver sample rows are in `benchmark_samples.csv`; per-profile environment snapshots are under `work/benchmark-conservative`, `work/benchmark-fast`, and `work/benchmark-current-15gb`.
+| Receiver | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 | Median MB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Main at `dca9222`, multipart | 51.913 | 64.509 | 64.886 | 63.236 | 58.876 | 63.236 |
+| Updated, binary | 113.080 | 105.852 | 113.785 | 113.719 | 109.987 | 113.080 |
+
+Both builds used the updated benchmark driver, Python 3.12.10, Waitress 3.0.2 and a fresh receiver for each run. Five pairs alternated which build ran first. The timer includes reading the prepared file, client chunk hashing, HTTP uploads, server checkpoints, final readback and publication. It excludes discovery, setup and independent verification after the final response. These results measure the Python client and receiver on one PC. They cannot predict phone throughput, radio quality or browser performance.
+
+### What changed
+
+- Median receiver process writes fell from 300,015,812 to 200,002,718 bytes per 100 MB file. Binary chunks avoid the extra multipart staging copy. Waitress still spools large requests. Process I/O counters measure writes requested by software, not physical drive traffic. Median receiver CPU time fell from 1.234 to 0.656 seconds.
+- Waitress now reads up to 256 KiB per socket call instead of 8 KiB. Its 512 KiB spool threshold and 600-second channel timeout remain unchanged. The driver verifies socket reuse. The Windows TCP buffer policy stays at its OS default.
+- Three exploratory trials per binary chunk size produced medians of 48.575, 107.717 and 52.466 MB/s at 4, 8 and 16 MiB respectively. Results varied across trials. The default stays at 8 MiB. Updated multipart at 8 MiB reached 85.940 MB/s in the exploratory comparison.
+- The transfer already synced the first, every fourth and final chunk. We removed an extra flush and redundant seek between checkpoints. The same durability schedule, validated rewind, retry budget and final on-disk hash remain. Parallel writes would break the receiver’s ordered recovery protocol. The sender instead hashes one chunk ahead, reuses hashes on retry and throttles progress updates to 10 Hz. Retry sleeps only affect failed requests.
+- A separate Node timing of the plain HTTP JavaScript SHA-256 fallback over twelve 8 MiB blocks took 3.627 seconds before and 1.167 seconds after changing to typed arrays and indexed reads. This single diagnostic excludes network time and is separate from the table.
+
+### Reproduce
+
+Run `./scripts/benchmark.ps1 -Profile fast -Sizes 100MB -Trials 5` from the project directory. For the baseline, use the same two Python benchmark scripts with `server.py` and `tunnel.py` from `dca9222`, which do not advertise binary support. To match the table’s cold starts, use one trial per invocation and alternate the starting build by pair. The optional Python flag `--transport multipart` tests compatibility on the new server.
+
+## Historical benchmark method
+
+The older measurements below used a Werkzeug loopback receiver, multipart requests and one trial per size and profile. The original rows are in `benchmark_results.csv`. They are separate from the Waitress comparison above.
 
 On Windows, scripts/benchmark.ps1 defaults to a conservative 100 MB loopback trial and creates a new timestamped output directory under ignored work/benchmarks/. Larger sizes and the fast profile require explicit selection. Results and raw samples from wrapper smoke tests are kept outside the checked-in CSVs. Metric headers use full unit names so PowerShell's case-insensitive CSV importer treats every column as distinct.
 
-## Current implementation measurements
+## Historical implementation measurements
 
 | Size | Mode / chunk | Duration | Avg MB/s | Mbps | Peak / min chunk MB/s | Peak RSS | CPU seconds | Process disk read / write | Retries / failed chunks | Final bytes | SHA-256 |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|

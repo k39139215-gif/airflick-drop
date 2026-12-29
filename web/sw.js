@@ -1,4 +1,4 @@
-const CACHE_NAME = 'airflick-shell-v11';
+const CACHE_NAME = 'airflick-shell-v12';
 const SHELL_CACHE_PREFIX = 'airflick-shell-';
 
 self.addEventListener('install', (event) => {

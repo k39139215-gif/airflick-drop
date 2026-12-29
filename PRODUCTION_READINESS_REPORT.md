@@ -1,6 +1,12 @@
 # Production readiness report
 
-## Windows verification on December 29, 2026
+## Home Wi-Fi update on December 29, 2026
+
+The updated suite passed 61 pytest tests and both Node suites. The Windows companion was launched offscreen with isolated receive paths and an isolated single-instance socket. The rendered name QR decoded correctly. LAN HTTP, mDNS discovery and an HTTP request by hostname succeeded on this PC. The served sender script ran under Node with simulated touch events and a worker adapter, transferring two files with matching SHA-256. An isolated Windows Startup folder test ran the generated VBS, verified the hidden companion and tray, and removed the startup entry. The existing installations remained running.
+
+See [the benchmark report](BENCHMARK_REPORT.md) for the 100 MB Waitress comparison. A physical phone, a real sign-in after reboot, browser installation and a router DHCP change remain unverified.
+
+## Earlier recovery verification on December 29, 2026
 
 All **50 pytest tests passed**, including the 46 recovered tests and four new checks for port configuration, collision handling and QR sizing. Both Node suites passed. All 13 tracked Python files compiled. The JavaScript files, inline sender script, web manifest and PowerShell benchmark wrapper passed syntax checks. The earlier 100 MB benchmark runs in both profiles and the conservative 15 GB result remain historical loopback evidence.
 
